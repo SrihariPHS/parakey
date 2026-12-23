@@ -22,6 +22,16 @@ def bench(mode, **kw):
 
 def pid(): return sh("pidof", pkg).strip()
 
+def cpu():
+    """Nanoseconds each of the keyboard's busy threads has run for. Barely affected by what else is running."""
+    out = {}
+    for line in sh(f"for t in /proc/{pid()}/task/*; do echo $(cat $t/comm | tr -d ' ') $(cat $t/schedstat); done").splitlines():
+        f = line.split()
+        if len(f) >= 4:
+            name = "render" if f[0] == "RenderThread" else "main" if pkg.startswith(f[0]) or f[0] in pkg else "other"
+            out[name] = out.get(name, 0) + int(f[1])
+    return out
+
 def allocated():
     """ART prints lifetime allocation, in whole megabytes, into its SIGQUIT trace."""
     before = set(sh("ls /data/anr").split())
@@ -49,12 +59,14 @@ res["open"] = bench("open", n=8)
 bench("type", n=1)                      # warm up
 sh("dumpsys gfxinfo", pkg, "reset")
 a = allocated()
+c = cpu()
 r = res["type"] = bench("type", n=2)
+d = cpu()
 b = allocated()
 res["frames"] = frames()
-if a and b:
-    n = int(re.search(r"n=(\d+)", r["letter_ms"])[1]) + int(re.search(r"n=(\d+)", r["space_ms"])[1])
-    res["alloc_kb_per_key"] = round((b - a) / n)
+n = sum(int(re.search(r"n=(\d+)", r[k])[1]) for k in ("letter_ms", "space_ms"))
+res["cpu_ms_per_key"] = {k: round((d[k] - c.get(k, 0)) / 1e6 / n, 2) for k in d}
+if a and b: res["alloc_kb_per_key"] = round((b - a) / n)
 if "swipe" in sys.argv[5:]:
     res["swipe"] = bench("swipe", n=2, text="hello_there_people_message_phone_about_think_great")
 print(json.dumps(res, indent=1))

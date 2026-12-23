@@ -918,17 +918,21 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     /** A surface held above the keys: the letter you are pressing, or its accents. */
-    private fun drawRaised(canvas: Canvas, r: RectF, radius: Float) {
+    private fun drawRaised(canvas: Canvas, r: RectF, radius: Float, alpha: Float = 1f) {
+        // Plain round rectangles: these are redrawn at a new size on every frame while they spring.
         val density = resources.displayMetrics.density
         paint.style = Paint.Style.FILL
+        paint.color = faded(palette.lift, alpha)
         for (step in 3 downTo 1) {
             val spread = step * density
-            card.setSoftRect(r.left - spread, r.top - spread + 2 * density, r.right + spread, r.bottom + spread + 2 * density, radius + spread)
-            paint.color = palette.lift
-            canvas.drawPath(card, paint)
+            canvas.drawRoundRect(r.left - spread, r.top - spread + 2 * density, r.right + spread, r.bottom + spread + 2 * density,
+                radius + spread, radius + spread, paint)
         }
-        drawCard(canvas, r, radius, palette.raised, edge = false)
+        paint.color = faded(palette.raised, alpha)
+        canvas.drawRoundRect(r, radius, radius, paint)
     }
+
+    private fun faded(color: Int, alpha: Float) = if (alpha >= 1f) color else colorWithAlpha(color, (Color.alpha(color) * alpha).toInt())
 
     private fun drawTopBar(canvas: Canvas) {
         val density = resources.displayMetrics.density
@@ -1111,12 +1115,11 @@ class KeyboardView @JvmOverloads constructor(
         val cx = rect.centerX().coerceIn(w / 2 + 2 * density, max(w / 2 + 2 * density, width - w / 2 - 2 * density))
         val bottom = max(rect.top - 5 * density, h + 2 * density)
         bubbleBounds.set(cx - w / 2, bottom - h, cx + w / 2, bottom)
-        val saved = if (alpha < 1f) canvas.saveLayerAlpha(bubbleBounds.left - 8 * density, bubbleBounds.top - 8 * density,
-            bubbleBounds.right + 8 * density, bubbleBounds.bottom + 8 * density, (alpha * 255).toInt()) else canvas.save()
+        val saved = canvas.save()
         val scale = .84f + .16f * grown
         canvas.scale(scale, scale, cx, bottom)
-        drawRaised(canvas, bubbleBounds, 12 * density)
-        textPaint.color = palette.text
+        drawRaised(canvas, bubbleBounds, 13 * density, alpha)
+        textPaint.color = faded(palette.text, alpha)
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = 28 * density
         textPaint.typeface = textFace
@@ -1480,7 +1483,7 @@ class KeyboardView @JvmOverloads constructor(
             canvas.scale(scale, scale, anchor.coerceIn(popupBounds.left, popupBounds.right), popupBounds.bottom)
             postInvalidateOnAnimation()
         }
-        drawRaised(canvas, popupBounds, 13 * density)
+        drawRaised(canvas, popupBounds, 14 * density)
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = 22f * density
         textPaint.typeface = textFace

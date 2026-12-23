@@ -2253,7 +2253,7 @@ def build_checks(h: Harness) -> None:
             h.tap_node("setup_row")
         root = h.dump_ui()
         xml = " ".join(node.attrib.get("text", "") for node in root.iter("node"))
-        ok = "READY" in xml and ("SELECTED" in xml or "ENABLED" in xml)
+        ok = "READY" in xml.upper() and ("SELECTED" in xml.upper() or "ENABLED" in xml.upper())
         h.start_activity(TRY, clear_top=True); time.sleep(0.4); h.ensure_keyboard()
         return ok, "setup shows model READY and keyboard ENABLED/SELECTED"
 

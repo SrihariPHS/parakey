@@ -5,9 +5,7 @@ import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -30,8 +28,13 @@ import android.widget.TextView
 import android.widget.Toast
 import com.parakey.keyboard.keyboard.KeyboardView
 import com.parakey.keyboard.keyboard.KeyboardTheme
+import com.parakey.keyboard.ui.AppColors
 import com.parakey.keyboard.ui.colorWithAlpha
 import com.parakey.keyboard.ui.dp
+import com.parakey.keyboard.ui.face
+import com.parakey.keyboard.ui.pressable
+import com.parakey.keyboard.ui.RowGroup
+import com.parakey.keyboard.ui.refine
 import com.parakey.keyboard.ui.roundedDrawable
 import com.parakey.keyboard.ui.setRoundedBackground
 import com.parakey.keyboard.update.UpdateChecker
@@ -44,18 +47,6 @@ import com.parakey.keyboard.voice.ModelRepository
 import com.parakey.keyboard.voice.ParakeetEngine
 
 class MainActivity : android.app.Activity() {
-
-    private data class AppColors(
-        val background: Int,
-        val card: Int,
-        val text: Int,
-        val muted: Int,
-        val border: Int,
-        val accent: Int,
-        val onAccent: Int,
-        val danger: Int,
-        val warning: Int,
-    )
 
     private data class StepRefs(
         val status: TextView,
@@ -93,15 +84,10 @@ class MainActivity : android.app.Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         settings = SettingsStore(this)
         if (savedInstanceState == null) intent?.getStringExtra("theme")?.let { settings.theme = it }
-        night = when (settings.theme) {
-            "dark", "amoled" -> true
-            "light" -> false
-            else -> (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
-        }
+        night = AppColors.isNight(this, settings)
         setTheme(if (night) R.style.Theme_Parakey_Dark else R.style.Theme_Parakey)
         super.onCreate(savedInstanceState)
-        colors = appColors(night, settings.accent)
+        colors = AppColors.of(settings, night)
         repository = ModelRepository(this)
         downloader = ModelDownloader(this)
         setupExpanded = savedInstanceState?.getBoolean("setupExpanded") == true
@@ -163,36 +149,6 @@ class MainActivity : android.app.Activity() {
         }
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
-    }
-
-    private fun appColors(dark: Boolean, accentName: String = "mint"): AppColors {
-        val accent = KeyboardTheme.accentPalette(accentName, dark)
-        val amoled = dark && settings.theme == "amoled"
-        return if (dark) {
-            AppColors(
-                background = if (amoled) Color.BLACK else Color.rgb(22, 24, 30),
-                card = if (amoled) Color.rgb(10, 10, 10) else Color.rgb(34, 37, 45),
-                text = Color.rgb(241, 245, 249),
-                muted = Color.rgb(148, 163, 184),
-                border = if (amoled) Color.rgb(40, 40, 40) else Color.rgb(51, 65, 85),
-                accent = accent.color,
-                onAccent = accent.onColor,
-                danger = Color.rgb(251, 113, 133),
-                warning = Color.rgb(251, 191, 36),
-            )
-        } else {
-            AppColors(
-                background = Color.rgb(242, 244, 247),
-                card = Color.WHITE,
-                text = Color.rgb(22, 24, 30),
-                muted = Color.rgb(83, 96, 112),
-                border = Color.rgb(226, 232, 240),
-                accent = accent.color,
-                onAccent = accent.onColor,
-                danger = Color.rgb(225, 29, 72),
-                warning = Color.rgb(146, 64, 14),
-            )
-        }
     }
 
     private fun buildUi() {
@@ -276,13 +232,14 @@ class MainActivity : android.app.Activity() {
     private fun buildHeader() = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(4), dp(6), 0, dp(15))
-        addView(appText("Parakey", 30f, colors.text, true).apply {
-            letterSpacing = -.035f
+        addView(appText("Parakey", 34f, colors.text, true).apply {
+            letterSpacing = -.03f
         }, LinearLayout.LayoutParams(0, -2, 1f))
         addView(appText("Test pad", 14f, colors.accent, true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(18), 0, dp(18), 0)
             setRoundedBackground(colorWithAlpha(colors.accent, 22), 24f, colorWithAlpha(colors.accent, 28))
+            pressable()
             setOnClickListener { openTestPad() }
         }, LinearLayout.LayoutParams(-2, dp(48)))
     }
@@ -309,17 +266,22 @@ class MainActivity : android.app.Activity() {
         addView(arrow, LinearLayout.LayoutParams(dp(26), dp(32)))
         setOnClickListener {
             setupExpanded = !setupExpanded
-            arrow.rotation = if (setupExpanded) 270f else 90f
+            arrow.animate().rotation(if (setupExpanded) 270f else 90f).setDuration(220).start()
             setupDetails.visibility = if (setupExpanded) View.VISIBLE else View.GONE
+            if (setupExpanded) {
+                setupDetails.alpha = 0f
+                setupDetails.translationY = -dp(6).toFloat()
+                setupDetails.animate().alpha(1f).translationY(0f).setDuration(220).start()
+            }
         }
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
     }
 
-    private fun sectionLabel(text: String) = appText(text, 17f, colors.text, true).apply {
-        setPadding(dp(5), dp(20), dp(5), dp(10))
+    private fun sectionLabel(text: String) = appText(text, 19f, colors.text, true).apply {
+        setPadding(dp(4), dp(28), dp(4), dp(12))
     }
 
-    private fun group() = LinearLayout(this).apply {
+    private fun group(box: LinearLayout = LinearLayout(this)) = box.apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16), dp(5), dp(16), dp(5))
         setRoundedBackground(colors.card, 20f)
@@ -351,14 +313,13 @@ class MainActivity : android.app.Activity() {
         }
         titleRow.addView(numberView, LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) })
         titleRow.addView(appText(title, 16f, colors.text, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
-        val status = appText("CHECKING", 9f, colors.muted, bold = true).apply {
-            letterSpacing = 0.06f
+        val status = appText("Checking", 12f, colors.muted, bold = true).apply {
             setPadding(dp(9), dp(4), dp(9), dp(4))
             setRoundedBackground(colorWithAlpha(colors.muted, 22), 50f)
         }
         titleRow.addView(status, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         card.addView(titleRow)
-        card.addView(appText(description, 12.5f, colors.muted).apply {
+        card.addView(appText(description, 14f, colors.muted).apply {
             setPadding(0, dp(9), 0, 0)
             setLineSpacing(dp(2).toFloat(), 1f)
         })
@@ -380,17 +341,18 @@ class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(13), 0, 0)
         }
-        val primary = appText(primaryText, 13f, colors.onAccent, bold = true).apply {
+        val primary = appText(primaryText, 14f, colors.onAccent, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(10), dp(14), dp(10))
             setRoundedBackground(colors.accent, 12f, rippleColor = colorWithAlpha(colors.onAccent, 35))
             isClickable = true
             isFocusable = true
+            pressable()
             setOnClickListener { primaryAction() }
         }
         actions.addView(primary, LinearLayout.LayoutParams(-2, -2))
         val secondary = if (secondaryText != null) {
-            appText(secondaryText, 12f, colors.accent, bold = true).apply {
+            appText(secondaryText, 14f, colors.accent, bold = true).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(12), dp(10), dp(4), dp(10))
                 isClickable = true
@@ -419,7 +381,7 @@ class MainActivity : android.app.Activity() {
             progressTintList = android.content.res.ColorStateList.valueOf(colors.accent)
             visibility = View.GONE
         }
-        val note = appText("One-time 126 MB download · CC-BY-4.0 · works offline", 10.5f, colors.muted)
+        val note = appText("One-time 126 MB download · CC-BY-4.0 · works offline", 12f, colors.muted)
         box.addView(progress, LinearLayout.LayoutParams(-1, dp(4)).apply { bottomMargin = dp(7) })
         box.addView(note)
         return box to note
@@ -429,7 +391,7 @@ class MainActivity : android.app.Activity() {
         val card = group()
         card.addView(appText(
             "Tap the mic, speak when you see Listening, then tap the square to insert. Tap × to cancel.",
-            12.5f,
+            14f,
             colors.muted,
         ).apply { setPadding(0, dp(5), 0, dp(11)) })
         tryField = EditText(this).apply {
@@ -437,6 +399,7 @@ class MainActivity : android.app.Activity() {
             hint = "Type here, or dictate with your voice…"
             setHintTextColor(colors.muted)
             setTextColor(colors.text)
+            typeface = face()
             textSize = 16f
             minLines = 3
             maxLines = 5
@@ -452,7 +415,7 @@ class MainActivity : android.app.Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(12), 0, 0)
         }
-        val clear = appText("Clear", 12f, colors.muted, bold = true).apply {
+        val clear = appText("Clear", 14f, colors.muted, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(10), dp(14), dp(10))
             setOnClickListener {
@@ -469,8 +432,8 @@ class MainActivity : android.app.Activity() {
     private fun toggleRow(label: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit): View {
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(56)
-            setPadding(0, dp(11), 0, dp(11))
+            minimumHeight = dp(60)
+            setPadding(0, dp(13), 0, dp(13))
             setRoundedBackground(Color.TRANSPARENT, 10f, colorWithAlpha(colors.accent, 25))
         }
         val labels = LinearLayout(this).apply {
@@ -485,10 +448,7 @@ class MainActivity : android.app.Activity() {
         val control = Switch(this).apply {
             isChecked = checked
             contentDescription = label
-            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
-            thumbTintList = android.content.res.ColorStateList(states, intArrayOf(colors.accent, colors.muted))
-            trackTintList = android.content.res.ColorStateList(states,
-                intArrayOf(colorWithAlpha(colors.accent, 90), colorWithAlpha(colors.muted, 50)))
+            refine(colors.accent, colors.onAccent, colors.muted)
             setOnCheckedChangeListener { _, value -> onChange(value) }
         }
         row.addView(control, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(14) })
@@ -498,8 +458,10 @@ class MainActivity : android.app.Activity() {
 
     private fun choiceRow(labels: List<String>, selected: Int, change: (Int) -> Unit): LinearLayout {
         val row = LinearLayout(this).apply {
+            tag = RowGroup.JOINED
             setRoundedBackground(colors.background, 15f)
             setPadding(dp(3), dp(3), dp(3), dp(3))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(14) }
         }
         fun select(index: Int) {
             for (i in 0 until row.childCount) {
@@ -528,7 +490,7 @@ class MainActivity : android.app.Activity() {
         step: Int = 5, unit: String = "%", change: (Int) -> Unit): View {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(14), 0, dp(2))
         }
         val title = LinearLayout(this)
         val percent = java.text.NumberFormat.getPercentInstance()
@@ -541,8 +503,7 @@ class MainActivity : android.app.Activity() {
             contentDescription = label
             this.max = (max - min) / step
             progress = (initial - min) / step
-            thumbTintList = android.content.res.ColorStateList.valueOf(colors.accent)
-            progressTintList = thumbTintList
+            refine(colors.accent, colors.muted)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
                     val next = min + step * progress
@@ -559,7 +520,7 @@ class MainActivity : android.app.Activity() {
     private fun addPreferences(content: LinearLayout) {
         fun section(title: String): LinearLayout {
             content.addView(sectionLabel(title))
-            return group().also { content.addView(it) }
+            return group(RowGroup(this, colors.border)).also { content.addView(it) }
         }
         fun layoutChanged() {
             refreshPreview()
@@ -575,7 +536,10 @@ class MainActivity : android.app.Activity() {
             position.visibility = if (it == 100) View.GONE else View.VISIBLE
             layoutChanged()
         }
-        val modeNote = appText("", 13f, colors.muted).apply { setPadding(0, dp(6), 0, dp(8)) }
+        val modeNote = appText("", 13f, colors.muted).apply {
+            tag = RowGroup.JOINED
+            setPadding(0, 0, 0, dp(14))
+        }
         fun showMode() {
             val docked = settings.layoutMode == 0
             widthControl.visibility = if (docked) View.VISIBLE else View.GONE
@@ -628,11 +592,14 @@ class MainActivity : android.app.Activity() {
         card.addView(toggleRow("Adapt to apps", "Casual chat, formatted mail, lists in notes and literal code", settings.appAware) {
             settings.appAware = it
         })
-        card.addView(appText("Type alongside English", 16f, colors.text).apply { setPadding(0, dp(12), 0, dp(8)) })
+        card.addView(appText("Type alongside English", 16f, colors.text).apply { setPadding(0, dp(14), 0, dp(4)) })
         card.addView(choiceRow(listOf("Off", "ES", "FR", "DE", "PT"), settings.language) {
             settings.language = it
         })
-        card.addView(appText("Spanish, French, German or Brazilian Portuguese", 13f, colors.muted).apply { setPadding(0, dp(6), 0, dp(10)) })
+        card.addView(appText("Spanish, French, German or Brazilian Portuguese", 13f, colors.muted).apply {
+            tag = RowGroup.JOINED
+            setPadding(0, 0, 0, dp(14))
+        })
         card.addView(toggleRow("Suggestions", "Show words above the keys", settings.suggestionsEnabled) {
             settings.suggestionsEnabled = it
             refreshPreview()
@@ -672,7 +639,7 @@ class MainActivity : android.app.Activity() {
             settings.learnPhrases = it
         })
         learning.addView(appText("Reset learning", 14f, colors.accent, true).apply {
-            minimumHeight = dp(48)
+            minimumHeight = dp(54)
             gravity = Gravity.CENTER_VERTICAL
             setOnClickListener {
                 AlertDialog.Builder(this@MainActivity)
@@ -691,14 +658,14 @@ class MainActivity : android.app.Activity() {
         val personalRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(12), 0, dp(11))
         }
         val personalText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         personalText.addView(appText("Personal dictionary", 16f, colors.text))
         personalCount = appText("", 13f, colors.muted).apply { setPadding(0, dp(2), 0, 0) }
         personalText.addView(personalCount)
         personalRow.addView(personalText, LinearLayout.LayoutParams(0, -2, 1f))
-        val addWord = appText("Add word", 12f, colors.accent, bold = true).apply {
+        val addWord = appText("Add word", 14f, colors.accent, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setRoundedBackground(colorWithAlpha(colors.accent, 20), 10f)
@@ -799,6 +766,7 @@ class MainActivity : android.app.Activity() {
             hint = label
             setHintTextColor(colors.muted)
             setTextColor(colors.text)
+            typeface = face()
             textSize = 16f
             isSingleLine = true
             filters = arrayOf(android.text.InputFilter.LengthFilter(64))
@@ -908,11 +876,16 @@ class MainActivity : android.app.Activity() {
                     }
                 }
             }
-            val dot = appText(if (selected) "✓" else "", 19f, colors.onAccent, true).apply {
-                gravity = Gravity.CENTER
-                setRoundedBackground(accent.color, 18f)
+            swatch.pressable()
+            val dot = View(this).apply {
+                background = if (!selected) roundedDrawable(this@MainActivity, accent.color, 15f) else
+                    android.graphics.drawable.LayerDrawable(arrayOf(
+                        roundedDrawable(this@MainActivity, Color.TRANSPARENT, 21f, accent.color, 2f),
+                        android.graphics.drawable.InsetDrawable(roundedDrawable(this@MainActivity, accent.color, 16f), dp(5)),
+                    ))
             }
-            swatch.addView(dot, FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER))
+            val size = dp(if (selected) 40 else 30)
+            swatch.addView(dot, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
             accents.addView(swatch, LinearLayout.LayoutParams(0, dp(58), 1f))
         }
         card.addView(accents)
@@ -932,7 +905,7 @@ class MainActivity : android.app.Activity() {
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
         }
         card.addView(appText("Parakey ${BuildConfig.VERSION_NAME}", 16f, colors.text, bold = true))
-        updateStatus = appText("Check for a newer version of Parakey.", 12f, colors.muted).apply {
+        updateStatus = appText("Check for a newer version of Parakey.", 14f, colors.muted).apply {
             setPadding(0, dp(4), 0, dp(10))
         }
         card.addView(updateStatus)
@@ -950,14 +923,14 @@ class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, 0)
         }
-        updateAction = appText("Check now", 12.5f, colors.onAccent, bold = true).apply {
+        updateAction = appText("Check now", 14f, colors.onAccent, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(10), dp(14), dp(10))
             setRoundedBackground(colors.accent, 12f, rippleColor = colorWithAlpha(colors.onAccent, 35))
             setOnClickListener { onUpdateAction() }
         }
         actions.addView(updateAction, LinearLayout.LayoutParams(-2, -2))
-        val releases = appText("Release notes", 12f, colors.accent, bold = true).apply {
+        val releases = appText("Release notes", 14f, colors.accent, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(10), dp(4), dp(10))
             setOnClickListener { openUrl("${BuildConfig.PROJECT_URL}/releases") }
@@ -1102,10 +1075,10 @@ class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(20), 0, dp(4))
         }
-        footer.addView(appText("Parakey ${BuildConfig.VERSION_NAME} · On-device speech", 10.5f, colors.muted))
+        footer.addView(appText("Parakey ${BuildConfig.VERSION_NAME} · On-device speech", 12f, colors.muted))
         footer.addView(appText(
             "NVIDIA Parakeet TDT-CTC 110M (CC-BY-4.0) · sherpa-onnx",
-            10f,
+            12f,
             colors.muted,
         ).apply { setPadding(0, dp(4), 0, 0) })
         val links = LinearLayout(this).apply {
@@ -1114,14 +1087,14 @@ class MainActivity : android.app.Activity() {
             setPadding(0, dp(8), 0, 0)
         }
         links.addView(link("Project on GitHub") { openUrl(BuildConfig.PROJECT_URL) })
-        links.addView(appText("  ·  ", 10f, colors.muted))
+        links.addView(appText("  ·  ", 13f, colors.muted))
         links.addView(link("Model license") { openUrl("https://creativecommons.org/licenses/by/4.0/") })
         footer.addView(links)
         return footer
     }
 
     private fun link(text: String, action: () -> Unit): TextView =
-        appText(text, 10.5f, colors.accent, bold = true).apply {
+        appText(text, 13f, colors.accent, bold = true).apply {
             setOnClickListener { action() }
             isClickable = true
         }
@@ -1139,7 +1112,7 @@ class MainActivity : android.app.Activity() {
             this.text = text
             setTextColor(color)
             textSize = sizeSp
-            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            typeface = context.face(bold)
             includeFontPadding = false
         }
 
@@ -1159,9 +1132,9 @@ class MainActivity : android.app.Activity() {
         // the IME service once it is selected or used.
         val isSelected = isEnabled && ParakeyImeService.instance != null
         when {
-            isSelected -> setPill(stepEnable.status, "SELECTED", colors.accent)
-            isEnabled -> setPill(stepEnable.status, "ENABLED", colors.warning)
-            else -> setPill(stepEnable.status, "NOT ENABLED", colors.danger)
+            isSelected -> setPill(stepEnable.status, "Selected", colors.accent)
+            isEnabled -> setPill(stepEnable.status, "Enabled", colors.warning)
+            else -> setPill(stepEnable.status, "Not enabled", colors.danger)
         }
         stepEnable.primary.text = if (isSelected) "Keyboard settings" else "Enable keyboard"
 
@@ -1170,11 +1143,11 @@ class MainActivity : android.app.Activity() {
             ParakeetEngine.get(this).preload()
         }
         if (downloading) {
-            setPill(stepModel.status, "DOWNLOADING", colors.warning)
+            setPill(stepModel.status, "Downloading", colors.warning)
         } else if (modelReady) {
-            setPill(stepModel.status, "READY", colors.accent)
+            setPill(stepModel.status, "Ready", colors.accent)
         } else {
-            setPill(stepModel.status, "NEEDED", colors.warning)
+            setPill(stepModel.status, "Needed", colors.warning)
         }
         stepModel.primary.text = if (modelReady) "Model ready ✓" else "Download model"
         stepModel.primary.isEnabled = !downloading
@@ -1190,7 +1163,7 @@ class MainActivity : android.app.Activity() {
         }
 
         val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        setPill(stepMic.status, if (micGranted) "GRANTED" else "NEEDED", if (micGranted) colors.accent else colors.warning)
+        setPill(stepMic.status, if (micGranted) "Allowed" else "Needed", if (micGranted) colors.accent else colors.warning)
         stepMic.primary.text = if (micGranted) "Microphone allowed ✓" else "Allow microphone"
 
         personalCount?.text = buildString {
@@ -1254,7 +1227,7 @@ class MainActivity : android.app.Activity() {
         stepModel.note?.text = "Downloading… 0%"
         stepModel.primary.text = "Downloading…"
         stepModel.primary.isEnabled = false
-        setPill(stepModel.status, "DOWNLOADING", colors.warning)
+        setPill(stepModel.status, "Downloading", colors.warning)
         downloader = ModelDownloader(this)
         downloader.start(object : ModelDownloader.Listener {
             override fun onProgress(percent: Int, downloadedBytes: Long, totalBytes: Long) {
@@ -1263,7 +1236,7 @@ class MainActivity : android.app.Activity() {
                     downloading = true
                     stepModel.progress?.progress = percent
                     stepModel.note?.text = "Downloading… $percent% · ${downloadedBytes / (1024 * 1024)} / ${totalBytes / (1024 * 1024)} MB"
-                    setPill(stepModel.status, "DOWNLOADING", colors.warning)
+                    setPill(stepModel.status, "Downloading", colors.warning)
                 }
             }
 
@@ -1289,7 +1262,7 @@ class MainActivity : android.app.Activity() {
                     stepModel.primary.text = "Download model"
                     refreshSetup()
                     stepModel.note?.text = "Download failed: $message"
-                    setPill(stepModel.status, "FAILED", colors.danger)
+                    setPill(stepModel.status, "Failed", colors.danger)
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Download failed")
                         .setMessage(message)
