@@ -132,14 +132,27 @@ object SuggestionEngine {
         "sure" to listOf("thing", "thanks", "I"),
     )
 
+    /** Everything loaded from resources. Published in one step, so a reader never sees half of it. */
+    private class Lexicon(
+        val words: List<String>,
+        val rank: Map<String, Int> = emptyMap(),
+        val phrases: Map<String, List<String>> = emptyMap(),
+        val index: WordIndex? = null,
+        val neural: NextWordModel? = null,
+    ) {
+        val byInitial = words.groupBy { it.first() }
+        val byPair = words.filter { it.length > 1 }.groupBy { pair(it[0], it[1]) }
+        val byEndpoints = words.groupBy { pair(it.first(), it.last()) }
+    }
+
+    private fun pair(a: Char, b: Char) = (a.code shl 16) or b.code
+
     @Volatile
-    private var dictionary: List<String> = fallbackWords
-    private var byInitial = fallbackWords.groupBy { it.first() }
-    private var byEndpoints = fallbackWords.groupBy { it.first() to it.last() }
+    private var lexicon = Lexicon(fallbackWords)
+    private val phrases get() = lexicon.phrases
 
-    fun glideWords(first: Char, last: Char) = byEndpoints[first to last].orEmpty()
+    fun glideWords(first: Char, last: Char) = lexicon.byEndpoints[pair(first, last)].orEmpty()
 
-    private val phrases = HashMap<String, List<String>>()
     // In ambiguous contexts, offer a chip and let the writer choose.
     private val alternatives = mapOf(
         "meat" to "meet", "meet" to "meat", "their" to "there", "there" to "their",
@@ -162,13 +175,25 @@ object SuggestionEngine {
         "have a" to listOf("good", "great", "nice"),
         "in the" to listOf("morning", "afternoon", "evening"),
     )
-    private var neural: NextWordModel? = null
-    internal fun neuralPredictions(context: String) = neural?.predict(context).orEmpty()
-    private val contextPattern = Regex("[a-z']+(?: +[a-z']+){0,3}$")
+    internal fun neuralPredictions(context: String) = lexicon.neural?.predict(context).orEmpty()
 
+    /** Up to four plain words leading to the one being typed. Runs on every key, so it scans by hand. */
     fun context(before: String): String {
-        val prior = before.dropLast(currentWord(before).length).trimEnd(' ').lowercase()
-        return contextPattern.find(prior)?.value?.replace(Regex(" +"), " ").orEmpty()
+        val text = before.dropLast(currentWord(before).length).lowercase()
+        fun plain(i: Int) = text[i] in 'a'..'z' || text[i] == '\''
+        var i = text.length
+        while (i > 0 && text[i - 1] == ' ') i--
+        val words = ArrayList<String>(4)
+        while (words.size < 4) {
+            val end = i
+            while (i > 0 && plain(i - 1)) i--
+            if (i == end) break
+            words.add(text.substring(i, end))
+            val gap = i
+            while (i > 0 && text[i - 1] == ' ') i--
+            if (i == gap) break
+        }
+        return if (words.size == 1) words[0] else words.asReversed().joinToString(" ")
     }
 
     internal fun ranked(context: String, prediction: List<String>? = null): List<String> {
@@ -183,50 +208,49 @@ object SuggestionEngine {
         return (lead + priority + specific + model + common).distinct()
     }
 
-    private var index: WordIndex? = null
-    private val rank = HashMap<String, Int>()
-    private val known = HashSet<String>()
+    val isReady: Boolean get() = lexicon.words !== fallbackWords
+
+    /** Read the dictionary away from the caller's thread. [done] runs there once it can be used. */
+    fun preload(context: Context, done: () -> Unit = {}) {
+        val app = context.applicationContext
+        Thread({ initialize(app); done() }, "parakey-dictionary").start()
+    }
+
+    /** Returns once the dictionary is usable, joining a load that is already running. */
+    fun initialize(context: Context) {
+        if (!isReady) load(context)
+    }
 
     @Synchronized
-    fun initialize(context: Context) {
-        if (dictionary.size > fallbackWords.size) return
-        val words = ArrayList<String>(24_000)
+    private fun load(context: Context) {
+        if (isReady) return
+        val words = LinkedHashSet<String>(64_000)
         try {
             context.resources.openRawResource(R.raw.words).bufferedReader().useLines { lines ->
                 for (line in lines) {
                     val word = line.trim().lowercase()
-                    if (word.length in 2..32 && word.all { it.isLetter() || it == '\'' }) {
-                        words.add(word)
-                    }
+                    if (word.length in 2..32 && word.all { it.isLetter() || it == '\'' }) words.add(word)
                 }
             }
         } catch (_: Throwable) {
         }
-        for (word in fallbackWords) {
-            if (!words.contains(word)) words.add(word)
-        }
+        words.addAll(fallbackWords)
+        val phrases = HashMap<String, List<String>>(16_000)
         context.resources.openRawResource(R.raw.phrases).bufferedReader().useLines { lines ->
             for (line in lines) phrases[line.substringBefore('\t')] = line.substringAfter('\t').split(' ')
         }
-        neural = context.resources.openRawResource(R.raw.nextword).buffered().use {
+        val neural = context.resources.openRawResource(R.raw.nextword).buffered().use {
             NextWordModel(java.io.DataInputStream(it))
         }
-        val unique = words.distinct()
-        byInitial = unique.groupBy { it.first() }
-        byEndpoints = unique.groupBy { it.first() to it.last() }
-        index = WordIndex(unique.take(MAX_RANK_FOR_CORRECTION + 1))
-        dictionary = unique
-        rank.clear()
-        known.clear()
-        unique.forEachIndexed { index, word ->
-            rank[word] = index
-            known.add(word)
-        }
+        val unique = words.toList()
+        val rank = HashMap<String, Int>(unique.size * 2)
+        unique.forEachIndexed { index, word -> rank[word] = index }
+        lexicon = Lexicon(unique, rank, phrases, WordIndex(unique.take(MAX_RANK_FOR_CORRECTION + 1)), neural)
     }
 
-    fun frequencyRank(word: String) = rank[word] ?: dictionary.size
+    fun frequencyRank(word: String) = lexicon.let { it.rank[word] ?: it.words.size }
 
-    fun dictionarySize(): Int = dictionary.size
+    fun dictionarySize(): Int = lexicon.words.size
 
     fun suggestions(
         prefix: String,
@@ -270,7 +294,8 @@ object SuggestionEngine {
             if (word.length > lower.length && word.startsWith(lower, true)) results.add(matchCase(prefix, word))
         }
         var added = 0
-        for (word in byInitial[lower.first()].orEmpty()) {
+        val sameStart = if (lower.length > 1) lexicon.byPair[pair(lower[0], lower[1])] else lexicon.byInitial[lower[0]]
+        for (word in sameStart.orEmpty()) {
             if (added >= MAX_SUGGESTIONS + 2) break
             if (word.startsWith(lower) && word != lower) {
                 val display = matchCase(prefix, word)
@@ -309,7 +334,8 @@ object SuggestionEngine {
         if (lower in protectedWords || lower in slang || (!expandShortcuts && lower in shortcuts)) return null
         // Common misspellings and contractions are checked before the known set.
         typoMap[lower]?.let { return matchCase(word, it) }
-        if (known.contains(lower) || level == 0) return null
+        val lexicon = lexicon
+        if (lower in lexicon.rank || level == 0) return null
         // Never rewrite an apostrophe word; it is almost always a contraction.
         if (word.contains("'")) return null
         if (lower.length < 3) return null
@@ -332,9 +358,9 @@ object SuggestionEngine {
             }?.let { return matchCase(word, it) }
         }
         val first = lower.first()
-        for (candidate in index?.candidates(lower) ?: byInitial[first].orEmpty()) {
+        for (candidate in lexicon.index?.candidates(lower) ?: lexicon.byInitial[first].orEmpty()) {
             if (candidate.first() != first && lower.length < 6) continue
-            if ((rank[candidate] ?: Int.MAX_VALUE) > MAX_RANK_FOR_CORRECTION) break
+            if ((lexicon.rank[candidate] ?: Int.MAX_VALUE) > MAX_RANK_FOR_CORRECTION) break
             if (kotlin.math.abs(candidate.length - lower.length) > 1) continue
             if (oneEditAway(lower, candidate)) return matchCase(word, candidate)
         }
@@ -345,9 +371,9 @@ object SuggestionEngine {
         // Never rewrite a capitalised token as a two-edit guess: names and
         // products are the usual victims (Priya -> Prior, Nginx -> Nine).
         if (word.firstOrNull()?.isUpperCase() == true) return null
-        for (candidate in byInitial[first].orEmpty()) {
+        for (candidate in lexicon.byInitial[first].orEmpty()) {
             if (kotlin.math.abs(candidate.length - lower.length) > 1) continue
-            val candidateRank = rank[candidate] ?: Int.MAX_VALUE
+            val candidateRank = lexicon.rank[candidate] ?: Int.MAX_VALUE
             if (candidateRank > MAX_RANK_FOR_TWO_EDIT) break
             if (!twoEditsAway(lower, candidate)) continue
             // Require a close length and a matching first letter, already true;
@@ -451,7 +477,7 @@ object SuggestionEngine {
     fun isKnown(word: String, personalWords: Collection<String> = emptyList()): Boolean {
         if (word.isBlank()) return true
         val lower = word.lowercase()
-        return known.contains(lower) || personalWords.any { it.equals(word, ignoreCase = true) }
+        return lower in lexicon.rank || personalWords.any { it.equals(word, ignoreCase = true) }
     }
 
     internal fun oneEditAwayForTest(a: String, b: String): Boolean = oneEditAway(a, b)
@@ -486,12 +512,17 @@ object SuggestionEngine {
         return replacement
     }
 
-    fun currentWord(textBeforeCursor: String): String =
-        Regex("""[\p{L}']+$""").find(textBeforeCursor)?.value.orEmpty()
-
-    fun previousWord(textBeforeCursor: String): String {
-        val word = currentWord(textBeforeCursor)
-        val prior = textBeforeCursor.dropLast(word.length).trimEnd()
-        return Regex("""[\p{L}']+$""").find(prior)?.value.orEmpty()
+    /** The letters and apostrophes touching the cursor. Runs on every key, so it scans by hand. */
+    fun currentWord(textBeforeCursor: String): String {
+        var i = textBeforeCursor.length
+        while (i > 0) {
+            val c = textBeforeCursor.codePointBefore(i)
+            if (c != '\''.code && !Character.isLetter(c)) break
+            i -= Character.charCount(c)
+        }
+        return textBeforeCursor.substring(i)
     }
+
+    fun previousWord(textBeforeCursor: String): String =
+        currentWord(textBeforeCursor.dropLast(currentWord(textBeforeCursor).length).trimEnd())
 }

@@ -9,6 +9,7 @@ class TypingMemory(context: Context) {
     private val session = linkedMapOf<String, Int>()
     private val token = Regex("[a-z]+(?:'[a-z]+)?")
     private var snapshot: String? = null
+    private var protectedCache: Set<String>? = null
     private val counts = linkedMapOf<String, Int>()
 
     private fun load() {
@@ -20,10 +21,12 @@ class TypingMemory(context: Context) {
             counts[entry.substringBeforeLast(':')] = n.coerceIn(1, 99)
         }
         snapshot = data
+        protectedCache = null
     }
 
     private fun save() {
         while (counts.size > 512) counts.remove(counts.keys.first())
+        protectedCache = null
         snapshot = counts.entries.joinToString("|") { "${it.key}:${it.value}" }
         prefs.edit().putString("counts", snapshot).apply()
     }
@@ -67,12 +70,13 @@ class TypingMemory(context: Context) {
     }
 
     fun protectedWords(): Set<String> {
-        val active = if (settings.learnPhrases) {
-            load()
-            counts
-        } else session
-        return active.filter { (key, n) -> n >= 2 && ' ' !in key }.keys.mapTo(mutableSetOf()) { it.removePrefix("!") }
+        if (!settings.learnPhrases) return if (session.isEmpty()) emptySet() else protectedIn(session)
+        load()
+        return protectedCache ?: protectedIn(counts).also { protectedCache = it }
     }
+
+    private fun protectedIn(active: Map<String, Int>) =
+        active.filter { (key, n) -> n >= 2 && ' ' !in key }.keys.mapTo(mutableSetOf()) { it.removePrefix("!") }
 
     fun following(context: String): List<String> {
         if (!settings.learnPhrases || context.isEmpty()) return emptyList()

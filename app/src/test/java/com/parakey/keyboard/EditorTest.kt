@@ -548,4 +548,61 @@ class EditorTest {
         assertNull(view.keyRectFor("1"))
         assertFalse(SettingsStore(ime).numberRowEnabled)
     }
+
+    /** Counts the calls that make the keyboard wait for the app being typed in. */
+    private fun countedEditor(): Pair<EditText, () -> Int> {
+        val field = EditText(ime).apply { inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES }
+        val info = EditorInfo()
+        val real = field.onCreateInputConnection(info)!!
+        var waits = 0
+        val connection = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader,
+            arrayOf(android.view.inputmethod.InputConnection::class.java)) { _, method, args ->
+            if (method.name.startsWith("get") && method.name != "getHandler") waits++
+            method.invoke(real, *args.orEmpty())
+        } as android.view.inputmethod.InputConnection
+        info.packageName = ""
+        ime.onCreateInputMethodInterface().startInput(connection, info)
+        ime.onStartInputView(info, false)
+        return field to { waits.also { waits = 0 } }
+    }
+
+    @Test fun aLetterReadsTheEditorOnce() {
+        val (field, waits) = countedEditor()
+        ime.onText("H")
+        waits()
+        ime.onText("e")
+        assertEquals(1, waits())
+        // The system reports the same cursor back. There is nothing left to do.
+        ime.onUpdateSelection(1, 1, 2, 2, -1, -1)
+        assertEquals(0, waits())
+        ime.onText("y")
+        waits()
+        ime.onSpace()
+        assertTrue(waits() <= 2)
+        assertEquals("Hey ", field.text.toString())
+    }
+
+    @Test fun movingTheCursorStillRefreshes() {
+        val (field, waits) = countedEditor()
+        view.layout(0, 0, 390, 280)
+        ime.onText("hel")
+        assertTrue(view.debugKeyMap().contains("help"))
+        field.setSelection(1)
+        ime.onUpdateSelection(3, 3, 1, 1, -1, -1)
+        assertTrue(waits() > 0)
+        assertFalse(view.debugKeyMap().contains("help"))
+    }
+
+    @Test fun shiftFollowsTheTextAlreadyRead() {
+        countedEditor()
+        ime.onText("Hi")
+        assertEquals(com.parakey.keyboard.keyboard.ShiftState.OFF, view.shiftState())
+        ime.onText(".")
+        ime.onSpace()
+        assertEquals(com.parakey.keyboard.keyboard.ShiftState.ON, view.shiftState())
+        ime.onText("O")
+        assertEquals(com.parakey.keyboard.keyboard.ShiftState.OFF, view.shiftState())
+        ime.onBackspace()
+        assertEquals(com.parakey.keyboard.keyboard.ShiftState.ON, view.shiftState())
+    }
 }

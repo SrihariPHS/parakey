@@ -204,13 +204,19 @@ class SettingsStore(context: Context) {
 
     private val listSeparator = "\u001F"
 
+    private var personalSource: String? = null
+    private var personalParsed: Set<String> = emptySet()
+
+    // Read on every key, so only parse it again when the saved text changes.
     var personalWords: Set<String>
-        get() = prefs.getString("personal_words", "")
-            .orEmpty()
-            .split(listSeparator)
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .toSet()
+        get() {
+            val saved = prefs.getString("personal_words", "").orEmpty()
+            if (saved != personalSource) {
+                personalParsed = saved.split(listSeparator).map { it.trim() }.filter { it.isNotBlank() }.toSet()
+                personalSource = saved
+            }
+            return personalParsed
+        }
         set(value) {
             prefs.edit().putString("personal_words", value.take(250).joinToString(listSeparator)).apply()
         }

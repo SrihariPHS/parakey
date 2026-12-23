@@ -39,6 +39,8 @@ import java.util.concurrent.Executors
 class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     companion object {
+        private const val CONTEXT_LENGTH = 96
+
         @Volatile
         var instance: ParakeyImeService? = null
             private set
@@ -51,6 +53,36 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     private var currentContext: String? = null
     private var currentRanking = emptyList<String>()
     @Volatile private var predictionRequest = 0L
+
+    /** What surrounds the cursor. Reading it is a round trip to the app being typed in, so each key reads once. */
+    private class EditorRead(val before: String, val selected: Boolean, val insideWord: Boolean, val cursor: Int) {
+        val editingExisting get() = selected || insideWord
+    }
+    private var lastRead: EditorRead? = null
+
+    private fun readEditor(): EditorRead {
+        val ic = currentInputConnection ?: return EditorRead("", selected = true, insideWord = false, cursor = -1)
+        if (Build.VERSION.SDK_INT >= 31) {
+            val near = ic.getSurroundingText(CONTEXT_LENGTH, 1, 0)
+            if (near != null) {
+                val start = minOf(near.selectionStart, near.selectionEnd).coerceIn(0, near.text.length)
+                val end = maxOf(near.selectionStart, near.selectionEnd).coerceIn(start, near.text.length)
+                return EditorRead(near.text.substring(0, start), start != end,
+                    near.text.getOrNull(end)?.isLetterOrDigit() == true,
+                    if (near.offset < 0) -1 else near.offset + end)
+            }
+        }
+        return EditorRead(ic.getTextBeforeCursor(CONTEXT_LENGTH, 0)?.toString().orEmpty(),
+            !ic.getSelectedText(0).isNullOrEmpty(),
+            ic.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true, -1)
+    }
+
+    /** Bring shift and suggestions up to date after the text changed. */
+    private fun refreshAfterEdit() {
+        val now = readEditor()
+        refreshShift(now)
+        refreshSuggestions(now)
+    }
 
     private fun forgetContext() {
         predictionRequest++
@@ -72,7 +104,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
                 mainHandler.post {
                     if (request == predictionRequest && currentRanking != result) {
                         currentRanking = result
-                        refreshSuggestions()
+                        refreshSuggestions(lastRead ?: return@post)
                     }
                 }
             }
@@ -105,7 +137,9 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     @Volatile private var generation = 0
     private var passwordField = false
     private var numericField = false
-    private var language: com.parakey.keyboard.text.CompanionLanguage? = null
+    private var languageId = 0
+    private var languageLoad: java.util.concurrent.Future<com.parakey.keyboard.text.CompanionLanguage>? = null
+    private val language get() = languageLoad?.get()
     private enum class Style { DEFAULT, CHAT, MAIL, NOTES, CODE }
     private var style = Style.DEFAULT
 
@@ -120,8 +154,15 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         }
         autoCorrectAllowed = info != null && allowsAutoCorrect(info) && style != Style.CODE
         val id = settings.language
-        if (id == 0) language = null
-        else if (autoCorrectAllowed && language?.id != id) language = com.parakey.keyboard.text.CompanionLanguage(this, id)
+        if (id == 0) languageLoad = null
+        else if (autoCorrectAllowed && (languageLoad == null || languageId != id)) {
+            languageId = id
+            languageLoad = predictions.submit(java.util.concurrent.Callable {
+                com.parakey.keyboard.text.CompanionLanguage(this, id).also {
+                    mainHandler.post { if (instance === this) refreshOpenedField() }
+                }
+            })
+        }
     }
 
     private var autoCorrectAllowed = true
@@ -145,7 +186,14 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         if (modelRepository.isInstalled()) {
             engine.preload()
         }
-        SuggestionEngine.initialize(this)
+        // Reading the dictionary takes longer than drawing the keyboard, so the keys don't wait for it.
+        SuggestionEngine.preload(this) { mainHandler.post { if (instance === this) refreshOpenedField() } }
+    }
+
+    private fun refreshOpenedField() {
+        if (!::keyboardView.isInitialized) return
+        lastRead = null
+        if (SuggestionEngine.isReady && languageLoad?.isDone != false) refreshSuggestions()
     }
 
     override fun onDestroy() {
@@ -191,6 +239,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
         super.onStartInput(info, restarting)
+        lastRead = null
         if (!restarting) {
             cancelDictation()
             if (::keyboardView.isInitialized) keyboardView.finishTyping()
@@ -226,7 +275,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         }
         keyboardView.showUndo(false)
         keyboardView.setShiftState(initialShift(info))
-        refreshSuggestions()
+        refreshOpenedField()
     }
 
     override fun onUpdateSelection(
@@ -238,8 +287,12 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        if (!dictationActive) refreshShiftAfterEdit()
-        refreshSuggestions()
+        // Usually this only reports back the key that was just handled.
+        val seen = lastRead
+        if (seen != null && !seen.selected && newSelStart == newSelEnd && newSelEnd == seen.cursor) return
+        val now = readEditor()
+        if (!dictationActive) refreshShift(now)
+        if (SuggestionEngine.isReady) refreshSuggestions(now)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -271,20 +324,22 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     private fun canRemember() = !passwordField &&
         (currentInputEditorInfo?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
 
-    private fun vocabulary() = if (canRemember()) settings.personalWords + memory.protectedWords()
-        else settings.personalWords
+    private fun vocabulary(): Set<String> {
+        val kept = if (canRemember()) memory.protectedWords() else emptySet()
+        return if (kept.isEmpty()) settings.personalWords else settings.personalWords + kept
+    }
 
     private fun identifier(before: String): Boolean {
         val token = before.takeLastWhile { !it.isWhitespace() }
         return token.any { it in "@:/_0123456789" } || '.' in token.dropLast(1)
     }
 
-    private fun correctAtBoundary(separator: String): Boolean {
+    private fun correctAtBoundary(separator: String, now: EditorRead): Boolean {
         val ic = currentInputConnection ?: return false
-        val before = ic.getTextBeforeCursor(96, 0)?.toString() ?: return false
+        SuggestionEngine.initialize(this)
+        val before = now.before
         val word = SuggestionEngine.currentWord(before)
-        if (word.isEmpty() || language?.protects(word) == true || identifier(before) ||
-            ic.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true) return false
+        if (word.isEmpty() || language?.protects(word) == true || identifier(before) || now.insideWord) return false
         val previous = SuggestionEngine.context(before)
         val replacement = SuggestionEngine.correct(word, vocabulary(), allowTwoEdit = true,
             context = previous, ranking = ranking(previous), level = if (style == Style.CHAT) 0 else settings.correctionLevel,
@@ -312,8 +367,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         correctionsApplied++
         keyboardView.showUndo(true)
         keyboardView.setStatus(label)
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
         return true
     }
 
@@ -326,8 +380,9 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     private var revision: SuggestionEngine.Revision? = null
 
-    private fun refreshSuggestions() {
+    private fun refreshSuggestions(read: EditorRead? = null) {
         revision = null
+        lastRead = null
         if (!::keyboardView.isInitialized) return
         keyboardView.showAlternatives = settings.suggestionsEnabled && autoCorrectAllowed
         keyboardView.glideEnabled = settings.glideTyping && autoCorrectAllowed && !passwordField && !numericField
@@ -340,8 +395,11 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             keyboardView.setSuggestions(emptyList())
             return
         }
-        val before = currentInputConnection?.getTextBeforeCursor(96, 0)?.toString().orEmpty()
-        if (identifier(before) || editingExistingText()) {
+        SuggestionEngine.initialize(this)
+        val now = read ?: readEditor()
+        lastRead = now
+        val before = now.before
+        if (identifier(before) || now.editingExisting) {
             if (keyboardView.hasSwipeChoices()) hideUndo()
             forgetContext()
             keyboardView.setTypingContext(false, "", emptyList())
@@ -395,14 +453,8 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         keyboardView.setSuggestions(if (settings.suggestionsEnabled) suggestions.take(3) else emptyList())
     }
 
-    private fun editingExistingText(): Boolean {
-        val editor = currentInputConnection ?: return true
-        return !editor.getSelectedText(0).isNullOrEmpty() ||
-            editor.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true
-    }
-
     override fun onSuggestion(text: String) {
-        if (text.isBlank() || !autoCorrectAllowed || editingExistingText()) return
+        if (text.isBlank() || !autoCorrectAllowed || readEditor().editingExisting) return
         if (text.startsWith("＋ ")) {
             val word = text.removePrefix("＋ ").trim()
             if (word.isNotEmpty()) {
@@ -413,7 +465,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
         val ic = currentInputConnection ?: return
-        if (text.codePoints().anyMatch { it >= 0x1F000 || it == 0x2764 }) {
+        if (hasEmoji(text)) {
             if (ic.getTextBeforeCursor(1, 0)?.lastOrNull()?.isLetterOrDigit() == true) onText(" ")
             return onText(text)
         }
@@ -439,8 +491,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             ic.endBatchEdit()
         }
         suggestionsCommitted++
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onFinishInput() {
@@ -475,8 +526,17 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             keyboardView.setStatus(word)
             keyboardView.showUndo(true)
         }
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
+    }
+
+    private fun hasEmoji(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val c = text.codePointAt(i)
+            if (c >= 0x1F000 || c == 0x2764) return true
+            i += Character.charCount(c)
+        }
+        return false
     }
 
     override fun onText(text: String) {
@@ -484,14 +544,16 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         hideUndo()
         val ic = currentInputConnection
         var completed: String? = null
-        if (ic != null && autoCorrectAllowed && text in setOf(".", ",", "!", "?") &&
-            ic.getSelectedText(0).isNullOrEmpty()) {
-            val spaced = ic.getTextBeforeCursor(1, 0)?.toString() == " "
-            if (spaced) ic.deleteSurroundingText(1, 0)
-            // A space already completed this word, so avoid a duplicate count or correction.
-            if (!spaced) {
-                if (settings.autocorrectEnabled && correctAtBoundary(text)) return
-                if (settings.learnPhrases && canRemember()) completed = ic.getTextBeforeCursor(96, 0)?.toString()
+        if (ic != null && autoCorrectAllowed && text.length == 1 && text[0] in ".,!?") {
+            val now = readEditor()
+            if (!now.selected) {
+                val spaced = now.before.endsWith(' ')
+                if (spaced) ic.deleteSurroundingText(1, 0)
+                // A space already completed this word, so avoid a duplicate count or correction.
+                if (!spaced) {
+                    if (settings.autocorrectEnabled && correctAtBoundary(text, now)) return
+                    if (settings.learnPhrases && canRemember()) completed = now.before
+                }
             }
         }
         var output = text
@@ -503,20 +565,18 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         if (ic?.commitText(output, 1) == true && completed != null) {
             remember(completed, SuggestionEngine.currentWord(completed))
         }
-        if (canRemember() && (keyboardView.currentPage() == KeyboardPage.EMOJI || text.codePoints().anyMatch { it >= 0x1F000 || it == 0x2764 })) {
+        if (canRemember() && (keyboardView.currentPage() == KeyboardPage.EMOJI || hasEmoji(text))) {
             settings.addEmojiRecent(text)
             keyboardView.setEmojiRecents(if (passwordField) emptyList() else settings.emojiRecents)
         }
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onAlternate(text: String) {
         if (text.isEmpty()) return
         hideUndo()
         currentInputConnection?.commitText(text, 1)
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onDeleteWord() {
@@ -525,16 +585,14 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
-            refreshShiftAfterEdit()
-            refreshSuggestions()
+            refreshAfterEdit()
             return
         }
         val before = ic.getTextBeforeCursor(256, 0)?.toString().orEmpty()
         val match = Regex("[\\p{L}\\p{N}'’]+\\s*$").find(before)
         if (match == null) return onBackspace()
         ic.deleteSurroundingText(match.value.length, 0)
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onCursorMove(direction: Int) {
@@ -558,8 +616,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         } else {
             if (!ic.deleteSurroundingTextInCodePoints(1, 0)) sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
         }
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onEnter() {
@@ -584,36 +641,32 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             }
             ic.commitText("\n$prefix", 1)
         }
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onSpace() {
         hideUndo()
         val ic = currentInputConnection ?: return
-        if (!ic.getSelectedText(0).isNullOrEmpty()) {
+        val now = readEditor()
+        if (now.selected) {
             ic.commitText(" ", 1)
-            refreshShiftAfterEdit()
-            refreshSuggestions()
+            refreshAfterEdit()
             return
         }
-        if (settings.autocorrectEnabled && autoCorrectAllowed && correctAtBoundary(" ")) return
-        if (autoCorrectAllowed && ic.getTextBeforeCursor(1, 0)?.toString() == " ") {
-            val two = ic.getTextBeforeCursor(2, 0)?.toString().orEmpty()
-            val beforeSpace = two.firstOrNull()
+        if (settings.autocorrectEnabled && autoCorrectAllowed && correctAtBoundary(" ", now)) return
+        val before = now.before
+        if (autoCorrectAllowed && before.endsWith(' ')) {
+            val beforeSpace = before.getOrNull(before.length - 2)
             if (beforeSpace != null && (beforeSpace.isLetterOrDigit() || beforeSpace in ",;:")) {
                 ic.deleteSurroundingText(1, 0)
                 ic.commitText(". ", 1)
-                refreshShiftAfterEdit()
-                refreshSuggestions()
+                refreshAfterEdit()
                 return
             }
         }
-        val before = if (autoCorrectAllowed && canRemember() && settings.learnPhrases)
-            ic.getTextBeforeCursor(96, 0)?.toString() else null
-        if (ic.commitText(" ", 1) && before != null) remember(before, SuggestionEngine.currentWord(before))
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        val learn = autoCorrectAllowed && canRemember() && settings.learnPhrases
+        if (ic.commitText(" ", 1) && learn) remember(before, SuggestionEngine.currentWord(before))
+        refreshAfterEdit()
     }
 
     override fun onMic() {
@@ -633,8 +686,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
                 ic.commitText(undo.removed, 1)
             } else toast("Text moved. Undo cancelled.")
             hideUndo()
-            refreshShiftAfterEdit()
-            refreshSuggestions()
+            refreshAfterEdit()
             return
         }
         val corrected = lastCorrectionApplied
@@ -656,8 +708,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             lastCorrectionApplied = null
             lastCorrectionRestore = null
             hideUndo()
-            refreshShiftAfterEdit()
-            refreshSuggestions()
+            refreshAfterEdit()
             return
         }
         val text = lastInsertedText ?: return
@@ -680,8 +731,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         lastCorrectionRestore = null
         keyboardView.showUndo(false)
         keyboardView.setStatus("Tap the mic and speak")
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onCancelDictation() {
@@ -738,8 +788,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         if (currentInputConnection?.commitText(text, 1) != true) return toast("Could not paste")
         if (remember && canRemember()) settings.addClipboardHistory(text)
         onClipboardClose()
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     override fun onClipboardClose() {
@@ -806,7 +855,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         return if (caps != 0) ShiftState.ON else ShiftState.OFF
     }
 
-    private fun refreshShiftAfterEdit() {
+    private fun refreshShift(now: EditorRead) {
         if (!::keyboardView.isInitialized) return
         if (!settings.autoCapitalizeEnabled || style == Style.CODE) {
             // An explicit caps-lock is still the user's choice; only ordinary
@@ -818,7 +867,9 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         }
         if (keyboardView.shiftState() == ShiftState.CAPS) return
         val info = currentInputEditorInfo ?: return
-        val caps = currentInputConnection?.getCursorCapsMode(info.inputType) ?: 0
+        // The same rule the editor applies, on the text already read. Ask it only when that text can't settle it.
+        val caps = if (now.before.isBlank()) currentInputConnection?.getCursorCapsMode(info.inputType) ?: 0
+            else TextUtils.getCapsMode(now.before, now.before.length, info.inputType)
         keyboardView.setShiftState(if (caps != 0) ShiftState.ON else ShiftState.OFF)
     }
 
@@ -951,8 +1002,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         keyboardView.hideVoiceMode()
         keyboardView.setStatus("Word deleted")
         keyboardView.showUndo(true)
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     internal fun finishDictation(transcription: Transcription) {
@@ -990,8 +1040,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         keyboardView.hideVoiceMode()
         keyboardView.setStatus("Dictation inserted")
         keyboardView.showUndo(true)
-        refreshShiftAfterEdit()
-        refreshSuggestions()
+        refreshAfterEdit()
     }
 
     private fun failDictation(message: String) {
