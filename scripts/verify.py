@@ -1108,7 +1108,7 @@ def build_checks(h: Harness) -> None:
         time.sleep(0.6)
         root = h.dump_ui()
         text = " ".join(node.attrib.get("text", "") for node in root.iter("node"))
-        return "Parakey" in text and "Type. Talk. Done." in text, "setup header renders"
+        return "Parakey" in text and "Test pad" in text, "setup header renders"
 
     def i_model():
         h.ensure_keyboard()
