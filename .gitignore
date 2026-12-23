@@ -35,3 +35,8 @@ verification/*.md
 .relentless/runs/
 # raw relentless run logs and the run lock; goal.md, score.tsv and ledger.tsv stay committed
 .relentless/.score.lock
+
+# Benchmark app build output
+benchmark/build/
+benchmark/.gradle/
+benchmark/.kotlin/

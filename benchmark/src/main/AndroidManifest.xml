@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="Parakey bench" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".BenchActivity" android:exported="true" android:windowSoftInputMode="stateHidden|adjustResize"/>
+    </application>
+    <instrumentation android:name=".Bench" android:targetPackage="com.parakey.bench"/>
+</manifest>
