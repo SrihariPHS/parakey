@@ -87,3 +87,12 @@ keys, run `python3 scripts/languages.py /path/to/dictionaries`.
 The spelling candidate index is an independent Kotlin implementation of
 the symmetric delete approach described by [SymSpell](https://github.com/wolfgarbe/SymSpell).
 No SymSpell code or dictionaries are bundled.
+
+## Figtree
+
+- Source: https://github.com/erikdkennedy/figtree
+- Copyright 2022 The Figtree Project Authors
+- Licence: SIL Open Font License 1.1 (https://openfontlicense.org)
+- Use: the lettering on the keys and in the app. `app/src/main/res/font/parakey_text.ttf`
+  and `parakey_medium.ttf` are two fixed weights (420 and 580) made from the
+  variable font and trimmed to the characters the app needs.

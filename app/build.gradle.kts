@@ -21,8 +21,8 @@ android {
         applicationId = "com.parakey.keyboard"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "2.0.1"
+        versionCode = 11
+        versionName = "2.1.0"
 
         buildConfigField("String", "MODEL_URL", "\"$modelUrl\"")
         buildConfigField("String", "TOKENS_URL", "\"$tokensUrl\"")

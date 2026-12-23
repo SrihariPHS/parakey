@@ -1,4 +1,4 @@
-# Parakey 2.0
+# Parakey 2.1
 
 **A real Android keyboard with private, on-device voice typing.**
 
@@ -40,11 +40,11 @@ keylogging, no overlays.
 | --- | --- | --- |
 | ![Light sunset theme](docs/theme-light-sunset.png) | ![Dark violet theme](docs/theme-dark-violet.png) | ![AMOLED rose theme](docs/theme-amoled-rose.png) |
 
-| Number row | PIN number pad | Updates |
-| --- | --- | --- |
-| ![Number row](docs/number-strip.png) | ![Number pad](docs/number-pad.png) | ![Updates card](docs/updates-card.png) |
+| PIN number pad | Updates |
+| --- | --- |
+| ![Number pad](docs/number-pad.png) | ![Updates card](docs/updates-card.png) |
 
-The images above show the earlier release.
+The images above show version 2.1 on an Android 15 emulator.
 
 ## What works
 
@@ -94,9 +94,9 @@ The images above show the earlier release.
 - **Appearance:** System, Light, Dark and true-black AMOLED modes with five
   accent palettes (mint, blue, violet, sunset, rose). Light accents are tuned
   for WCAG contrast; the keyboard and setup screen share the same palette.
-- **Number row** shows 1–0 above the letters by default. It uses the
-  same raised key style and 20% shorter than a letter row. It leaves the
-  symbols and emoji pages unchanged. Off by default.
+- **Number row** shows 1–0 above the letters by default. Its keys are 20%
+  shorter than a letter row and slightly quieter. It leaves the symbols and
+  emoji pages unchanged. Turn it off under Layout.
 - **Number-only pad:** PINs get a 3×4 keypad. Phone and quantity fields get dedicated layouts
   with backspace and enter, no letters and no word suggestions. Voice typing is
   disabled there.

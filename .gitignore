@@ -40,3 +40,6 @@ verification/*.md
 benchmark/build/
 benchmark/.gradle/
 benchmark/.kotlin/
+
+# Built apps
+/Parakey-*.apk
