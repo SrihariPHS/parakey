@@ -7,6 +7,10 @@ import android.graphics.Color
 data class KeyboardPalette(
     val background: Int,
     val key: Int,
+    /** The number row: present, but quieter than the letters. */
+    val digit: Int,
+    /** Letters and accents held above the keys. */
+    val raised: Int,
     val keyPressed: Int,
     val special: Int,
     val specialPressed: Int,
@@ -18,7 +22,10 @@ data class KeyboardPalette(
     val suggestionBg: Int,
     val suggestionText: Int,
     val border: Int,
+    /** The crisp lower edge of a key. */
     val shadow: Int,
+    /** One of three soft steps under a raised surface. */
+    val lift: Int,
     val danger: Int,
     val warning: Int,
     val overlay: Int,
@@ -28,6 +35,8 @@ data class KeyboardDimens(
     val topBar: Float = 52f,
     val row: Float = 52f,
     val gap: Float = 6f,
+    /** Added between rows, on top of [gap]. */
+    val rowGap: Float = 0f,
     val sidePad: Float = 4f,
     val keyRadius: Float = 9f,
     val letterSize: Float = 22f,
@@ -78,7 +87,7 @@ object KeyboardTheme {
             AccentPalette(Color.rgb(190, 18, 60), Color.rgb(159, 18, 57), Color.WHITE)
         }
         else -> if (dark) {
-            AccentPalette(Color.rgb(45, 212, 191), Color.rgb(20, 184, 166), Color.rgb(4, 47, 46))
+            AccentPalette(Color.rgb(84, 209, 168), Color.rgb(58, 178, 140), Color.rgb(3, 40, 30))
         } else {
             AccentPalette(Color.rgb(12, 124, 91), Color.rgb(9, 100, 74), Color.WHITE)
         }
@@ -100,12 +109,15 @@ object KeyboardTheme {
         return when {
             amoled -> darkPalette(accent).copy(
                 background = Color.BLACK,
-                key = Color.rgb(10, 10, 10),
-                keyPressed = Color.rgb(28, 28, 28),
-                special = Color.rgb(20, 20, 20),
-                specialPressed = Color.rgb(36, 36, 36),
-                suggestionBg = Color.rgb(18, 18, 18),
+                key = Color.rgb(25, 27, 29),
+                digit = Color.rgb(15, 16, 18),
+                raised = Color.rgb(47, 51, 55),
+                keyPressed = Color.rgb(58, 63, 68),
+                special = Color.rgb(13, 14, 15),
+                specialPressed = Color.rgb(42, 46, 50),
+                suggestionBg = Color.rgb(25, 27, 29),
                 border = Color.rgb(40, 40, 40),
+                shadow = Color.TRANSPARENT,
                 overlay = Color.BLACK,
             )
             dark -> darkPalette(accent)
@@ -114,42 +126,48 @@ object KeyboardTheme {
     }
 
     private fun lightPalette(accent: AccentPalette) = KeyboardPalette(
-        background = Color.rgb(225, 230, 236),
+        background = Color.rgb(228, 232, 235),
         key = Color.WHITE,
-        keyPressed = Color.rgb(189, 203, 218),
-        special = Color.rgb(207, 215, 225),
-        specialPressed = Color.rgb(203, 213, 225),
-        text = Color.rgb(15, 23, 42),
-        hint = Color.rgb(91, 107, 128),
+        digit = Color.rgb(241, 243, 245),
+        raised = Color.WHITE,
+        keyPressed = Color.rgb(198, 207, 214),
+        special = Color.rgb(207, 214, 219),
+        specialPressed = Color.rgb(180, 190, 198),
+        text = Color.rgb(18, 24, 28),
+        hint = Color.rgb(84, 96, 105),
         accent = accent.color,
         accentPressed = accent.pressed,
         onAccent = accent.onColor,
         suggestionBg = Color.WHITE,
-        suggestionText = Color.rgb(71, 85, 105),
-        border = Color.rgb(226, 232, 240),
-        shadow = Color.argb(18, 36, 47, 64),
+        suggestionText = Color.rgb(58, 69, 77),
+        border = Color.rgb(214, 220, 225),
+        shadow = Color.argb(38, 20, 34, 44),
+        lift = Color.argb(13, 20, 34, 44),
         danger = Color.rgb(225, 29, 72),
         warning = Color.rgb(217, 119, 6),
         overlay = Color.rgb(248, 250, 252),
     )
 
     private fun darkPalette(accent: AccentPalette) = KeyboardPalette(
-        background = Color.rgb(22, 24, 30),
-        key = Color.rgb(55, 58, 68),
-        keyPressed = Color.rgb(95, 103, 120),
-        special = Color.rgb(72, 76, 88),
-        specialPressed = Color.rgb(51, 65, 85),
-        text = Color.rgb(241, 245, 249),
-        hint = Color.rgb(148, 163, 184),
+        background = Color.rgb(20, 23, 25),
+        key = Color.rgb(48, 53, 58),
+        digit = Color.rgb(36, 40, 44),
+        raised = Color.rgb(66, 73, 79),
+        keyPressed = Color.rgb(82, 91, 99),
+        special = Color.rgb(32, 36, 39),
+        specialPressed = Color.rgb(66, 74, 81),
+        text = Color.rgb(241, 244, 246),
+        hint = Color.rgb(154, 165, 173),
         accent = accent.color,
         accentPressed = accent.pressed,
         onAccent = accent.onColor,
-        suggestionBg = Color.rgb(55, 58, 68),
-        suggestionText = Color.rgb(203, 213, 225),
-        border = Color.rgb(38, 52, 73),
-        shadow = Color.argb(54, 0, 0, 0),
+        suggestionBg = Color.rgb(48, 53, 58),
+        suggestionText = Color.rgb(200, 208, 214),
+        border = Color.rgb(52, 58, 63),
+        shadow = Color.argb(110, 0, 0, 0),
+        lift = Color.argb(34, 0, 0, 0),
         danger = Color.rgb(251, 113, 133),
         warning = Color.rgb(251, 191, 36),
-        overlay = Color.rgb(15, 23, 42),
+        overlay = Color.rgb(20, 23, 25),
     )
 }

@@ -54,7 +54,12 @@ internal class KeyboardHost(context: android.content.Context) : FrameLayout(cont
         }
     }
 
+    private var look: Triple<Boolean, Int, Int>? = null
+
     fun configure(enabled: Boolean, color: Int, hint: Int) {
+        val next = Triple(enabled, color, hint)
+        if (look == next) return
+        look = next
         floating = enabled
         grip.visibility = if (floating) VISIBLE else GONE
         val keysLayout = keys.layoutParams as LayoutParams

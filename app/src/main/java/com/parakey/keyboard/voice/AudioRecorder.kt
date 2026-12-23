@@ -116,7 +116,12 @@ class AudioRecorder(
     }
 
     private fun recordLoop(audioRecord: AudioRecord, bufferSize: Int) {
-        val buffer = ShortArray(maxOf(800, bufferSize / 2))
+        // Fifty milliseconds at a time keeps the level display moving with the voice. Silence is still judged
+        // over the longer block it was tuned on.
+        val buffer = ShortArray(800)
+        val block = maxOf(800, bufferSize / 2)
+        var blockSum = 0.0
+        var blockSize = 0
         while (running) {
             val read = try {
                 audioRecord.read(buffer, 0, buffer.size)
@@ -149,12 +154,17 @@ class AudioRecorder(
             lastPeak = maxOf(lastPeak, peak)
             sumLevel += rms
             levelCount++
-            val level = (rms * 9f).coerceIn(0.02f, 1f)
-            onAmplitude(level)
+            onAmplitude(shownLevel(rms))
+            blockSum += sum
+            blockSize += read
+            var quiet = false
+            if (blockSize >= block) {
+                quiet = silenceStop && silence.update(sqrt(blockSum / blockSize).toFloat(), blockSize)
+                blockSum = 0.0
+                blockSize = 0
+            }
             synchronized(lock) {
-                if (totalSamples * 1000L / sampleRate >= maxDurationMs || (silenceStop && silence.update(rms, read))) {
-                    running = false
-                }
+                if (totalSamples * 1000L / sampleRate >= maxDurationMs || quiet) running = false
             }
             if (!running) {
                 onAutoStop()
@@ -236,6 +246,9 @@ class AudioRecorder(
 
     fun isRecording(): Boolean = started
 }
+
+/** Loudness for the eye: quiet speech is clearly there, and loud speech never flattens against the top. */
+internal fun shownLevel(rms: Float): Float = (1f - kotlin.math.exp(-rms * 7f)).coerceIn(.02f, 1f)
 
 /** Count samples instead of callbacks, since record buffer sizes vary across phones. */
 internal class SpeechEnd(private val rate: Int) {

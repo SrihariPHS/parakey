@@ -1126,6 +1126,12 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     fun applyAppearance() {
         if (!::keyboardView.isInitialized) return
         keyboardView.applyStyle(settings, resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        if (Build.VERSION.SDK_INT >= 30) {
+            // The system draws its own hide and switch buttons under the keys. Tell it what they sit on.
+            val light = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val bright = android.graphics.Color.luminance(keyboardView.palette.background) > .5f && settings.layoutMode != 2
+            window?.window?.insetsController?.setSystemBarsAppearance(if (bright) light else 0, light)
+        }
         host.configure(settings.layoutMode == 2 && !passwordField && !numericField,
             keyboardView.palette.background, keyboardView.palette.hint)
         val numeric = numericField && (settings.numericPadEnabled || passwordField)
@@ -1234,6 +1240,31 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
                     if (requestGeneration == generation) failDictation(t.message ?: "Test transcription failed")
                 }
             }
+        }
+    }
+
+    /** The listening view driven by a recording, for devices without a microphone. */
+    fun debugListenWav(path: String) {
+        val file = File(getExternalFilesDir(null) ?: filesDir, path)
+        if (!file.isFile) return toast("Test WAV not found")
+        cancelDictation()
+        val session = generation
+        dictationActive = true
+        keyboardView.showVoiceMode()
+        keyboardView.setRecording(true)
+        keyboardView.setStatus("Listening…")
+        captureWorker.execute {
+            val wav = WavReader.read(file)
+            val block = wav.sampleRate / 20
+            for (at in 0 until wav.samples.size - block step block) {
+                if (generation != session) return@execute
+                var sum = 0.0
+                for (i in at until at + block) sum += wav.samples[i].toDouble() * wav.samples[i]
+                val level = com.parakey.keyboard.voice.shownLevel(kotlin.math.sqrt(sum / block).toFloat())
+                mainHandler.post { if (generation == session) keyboardView.addAmplitude(level) }
+                Thread.sleep(50)
+            }
+            mainHandler.post { if (generation == session) debugInjectWav(path) }
         }
     }
 

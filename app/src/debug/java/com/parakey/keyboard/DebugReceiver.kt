@@ -34,6 +34,10 @@ class DebugReceiver : BroadcastReceiver() {
                     ParakeyImeService.instance?.debugInjectWav(intent.getStringExtra("wav").orEmpty())
                     ok("inject_wav")
                 }
+                "listen_wav" -> {
+                    ParakeyImeService.instance?.debugListenWav(intent.getStringExtra("wav").orEmpty())
+                    ok("listen_wav")
+                }
                 "insert" -> {
                     ParakeyImeService.instance?.debugInsertText(intent.getStringExtra("text").orEmpty())
                     ok("insert")

@@ -17,6 +17,7 @@ enum class KeyAction {
 enum class KeyIcon {
     NONE,
     SHIFT,
+    SHIFTED,
     CAPS,
     BACKSPACE,
     ENTER,

@@ -1,0 +1,14 @@
+// Builds a side-by-side copy signed with the local debug key: ./gradlew -I scripts/preview.gradle assemblePreview
+beforeProject { project ->
+    project.pluginManager.withPlugin('com.android.application') {
+        def android = project.extensions.getByName('android')
+        android.buildTypes.create('preview') {
+            initWith(android.buildTypes.release)
+            applicationIdSuffix '.preview'
+            versionNameSuffix '-preview'
+            signingConfig android.signingConfigs.debug
+            matchingFallbacks = ['release']
+        }
+        android.sourceSets.preview.res.srcDir(project.rootProject.file('preview/res'))
+    }
+}

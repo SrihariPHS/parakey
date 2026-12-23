@@ -1,16 +1,15 @@
 package com.parakey.keyboard.keyboard
 
 import android.content.Context
+import com.parakey.keyboard.R
 import com.parakey.keyboard.SettingsStore
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -34,6 +33,13 @@ class KeyboardView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
 ) : View(context, attrs) {
+
+    private companion object {
+        const val RELEASE_MS = 150f
+        const val BUBBLE_HOLD_MS = 35L
+        const val BUBBLE_FADE_MS = 110f
+        const val AMPLITUDE_MS = 50f
+    }
 
     interface Listener {
         fun onGlide(word: String)
@@ -81,7 +87,9 @@ class KeyboardView @JvmOverloads constructor(
     private var initialScroll = 0f
     private var clipboardDown: String? = null
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+    // The keys only move when the keyboard's size, page or style does. The strip above them changes as you type.
     private var geometryDirty = true
+    private var stripDirty = true
     private var suggestions: List<String> = emptyList()
     private val profile = TouchProfile(context)
     private val offsetX get() = profile.x
@@ -125,11 +133,13 @@ class KeyboardView @JvmOverloads constructor(
     private var hapticsEnabled = true
     private var soundEnabled = true
     private var hapticEvents = 0
-    private var soundEvents = 0
     private val suggestionRects = mutableListOf<RectF>()
 
-    private val amplitudes = FloatArray(28)
+    private val amplitudes = FloatArray(64)
     private var amplitudeIndex = 0
+    private var amplitudeAt = 0L
+    private var loudness = 0f
+    private var stripChangedAt = 0L
 
     private var keyRects: List<Pair<Key, RectF>> = emptyList()
     private var keyTouchRects: List<Pair<Key, RectF>> = emptyList()
@@ -217,26 +227,35 @@ class KeyboardView @JvmOverloads constructor(
         vibration = if (settings.customHaptics && settings.hapticsEnabled && isEnabled)
             android.os.VibrationEffect.createOneShot(settings.hapticLength.toLong(), settings.hapticPower * 255 / 100)
         else null
-        split = settings.layoutMode == 1
-        widthPercent = if (settings.layoutMode == 2 || split) 100 else settings.widthPercent
-        alignment = settings.alignment
+        val nextSplit = settings.layoutMode == 1
+        val nextWidth = if (settings.layoutMode == 2 || nextSplit) 100 else settings.widthPercent
+        if (split != nextSplit || widthPercent != nextWidth || alignment != settings.alignment) {
+            split = nextSplit
+            widthPercent = nextWidth
+            alignment = settings.alignment
+            geometryDirty = true
+            requestLayout()
+            invalidate()
+        }
         setPalette(KeyboardTheme.palette(context, settings.theme, settings.accent))
         val compact = settings.compactKeys
         setDimens(KeyboardDimens(
-            row = (if (landscape) (if (compact) 34f else 40f) else (if (compact) 44f else 52f)) *
+            row = (if (landscape) (if (compact) 34f else 40f) else (if (compact) 42f else 50f)) *
                 settings.heightPercent / 100f,
             topBar = if (landscape) 40f else 50f,
             gap = (settings.spacing - if (landscape) 1 else 0).coerceAtLeast(1).toFloat(),
             letterSize = if (landscape) 18f else 22f,
-            specialSize = if (landscape) 11f else 12.5f,
+            rowGap = if (landscape) 0f else 2.5f,
+            specialSize = if (landscape) 12f else 14f,
             keyRadius = if (settings.roundedKeys) settings.curve.toFloat() else 4f,
         ))
         setNumberRow(settings.numberRowEnabled)
     }
 
     fun setPalette(next: KeyboardPalette) {
+        if (palette == next) return
         palette = next
-        invalidate()
+        keysChanged()
     }
 
     fun setEmojiRecents(next: List<String>) {
@@ -262,13 +281,15 @@ class KeyboardView @JvmOverloads constructor(
     fun isNumericOnly(): Boolean = numericOnly
 
     fun setEditor(phone: Boolean, shortcut: String, enterLabel: String, privateField: Boolean) {
+        if (this.phone == phone && this.shortcut == shortcut && this.enterLabel == enterLabel &&
+            this.privateField == privateField && !privateField) return
         this.phone = phone
         this.shortcut = shortcut
         this.enterLabel = enterLabel
         if (privateField) {
             closeSearch()
             if (page == KeyboardPage.EMOJI) setPage(KeyboardPage.LETTERS)
-            lifted = null
+            forgetPresses()
         }
         this.privateField = privateField
         geometryDirty = true
@@ -303,12 +324,13 @@ class KeyboardView @JvmOverloads constructor(
 
     fun resetFeedbackCounters() {
         hapticEvents = 0
-        soundEvents = 0
+        KeySound.played.set(0)
     }
 
-    fun feedbackCounters(): Pair<Int, Int> = hapticEvents to soundEvents
+    fun feedbackCounters(): Pair<Int, Int> = hapticEvents to KeySound.played.get()
 
     fun setDimens(next: KeyboardDimens) {
+        if (dimens == next) return
         dimens = next
         geometryDirty = true
         requestLayout()
@@ -341,7 +363,7 @@ class KeyboardView @JvmOverloads constructor(
         if (next == ShiftState.OFF) lastShiftTapTime = 0L
         if (shift == next) return
         shift = next
-        invalidate()
+        keysChanged()
     }
 
     fun shiftState(): ShiftState = shift
@@ -358,6 +380,7 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     fun setStatus(text: String) {
+        if (statusText == text) return
         statusText = text
         invalidate()
     }
@@ -381,7 +404,9 @@ class KeyboardView @JvmOverloads constructor(
         closeSearch()
         voiceMode = true
         clipboardMode = false
-        geometryDirty = true
+        loudness = 0f
+        stripDirty = true
+        stripChangedAt = SystemClock.uptimeMillis()
         recording = false
         processing = false
         statusText = "Preparing model…"
@@ -389,8 +414,10 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     fun hideVoiceMode() {
+        if (!voiceMode && !recording && !processing) return
+        if (voiceMode) stripChangedAt = SystemClock.uptimeMillis()
         voiceMode = false
-        geometryDirty = true
+        stripDirty = true
         recording = false
         processing = false
         invalidate()
@@ -400,19 +427,28 @@ class KeyboardView @JvmOverloads constructor(
 
     private var swipeChoices = false
     fun hasSwipeChoices() = swipeChoices
-    private val releaseColors = android.animation.ArgbEvaluator()
-    private var lifted: Key? = null
-    private var liftedAt = 0L
     fun showUndo(available: Boolean) {
+        if (!swipeChoices && undoAvailable == available) return
         swipeChoices = false
         undoAvailable = available
-        geometryDirty = true
+        stripChanged()
+    }
+
+    private fun stripChanged() {
+        stripDirty = true
+        invalidate()
+    }
+
+    /** The resting picture of the keys is out of date. */
+    private fun keysChanged() {
+        facesDirty = true
         invalidate()
     }
 
     fun addAmplitude(level: Float) {
         amplitudes[amplitudeIndex] = level.coerceIn(0f, 1f)
         amplitudeIndex = (amplitudeIndex + 1) % amplitudes.size
+        amplitudeAt = SystemClock.uptimeMillis()
         if (recording) postInvalidateOnAnimation()
     }
 
@@ -435,9 +471,7 @@ class KeyboardView @JvmOverloads constructor(
             pressedSuggestionRect = null
         }
         suggestions = items
-        suggestionRects.clear()
-        geometryDirty = true
-        invalidate()
+        stripChanged()
     }
 
     fun setClipboardData(items: List<String>, preview: String, sensitive: Boolean = false) {
@@ -448,7 +482,7 @@ class KeyboardView @JvmOverloads constructor(
         search?.update(items)
         clipboardPreview = preview
         clipScroll = 0f
-        geometryDirty = true
+        stripDirty = true
         if (clipboardMode) invalidate()
     }
 
@@ -456,7 +490,7 @@ class KeyboardView @JvmOverloads constructor(
         clipScroll = 0f
         clipboardMode = true
         voiceMode = false
-        geometryDirty = true
+        stripDirty = true
         recording = false
         processing = false
         invalidate()
@@ -464,8 +498,9 @@ class KeyboardView @JvmOverloads constructor(
 
     fun hideClipboardMode() {
         closeSearch()
+        if (!clipboardMode && clipboardItems.isEmpty() && clipboardPreview.isEmpty()) return
         clipboardMode = false
-        geometryDirty = true
+        stripDirty = true
         clipboardPreview = ""
         clipboardItems = emptyList()
         sensitiveClip = false
@@ -496,10 +531,14 @@ class KeyboardView @JvmOverloads constructor(
         val top = dimens.topBar * density
         val bottomPad = 6f * density
         val rowUnits = spec.rows.sumOf { it.heightFactor.toDouble() }.toFloat()
-        val content = (top + 4f * density + rowUnits * row + (spec.rows.size - 1) * gap + bottomPad + bottomInset).toInt()
+        val content = (top + 4f * density + rowUnits * row + (spec.rows.size - 1) * (gap + dimens.rowGap * density) + bottomPad + bottomInset).toInt()
         val screen = resources.displayMetrics
         val cap = (screen.heightPixels * if (screen.widthPixels > screen.heightPixels) .64f else .56f).toInt()
         return min(content, cap)
+    }
+
+    private fun settleLayout() {
+        if (geometryDirty) layoutGeometry(width, height) else if (stripDirty) layoutStrip(width, height)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -529,7 +568,8 @@ class KeyboardView @JvmOverloads constructor(
         val rowCount = spec.rows.size.coerceAtLeast(1)
         val availableHeight = (height - contentTop - 6f * density - bottomInset).coerceAtLeast(1f)
         val rowUnits = spec.rows.sumOf { it.heightFactor.toDouble() }.toFloat().coerceAtLeast(0.1f)
-        val unitHeight = ((availableHeight - (rowCount - 1) * gap) / rowUnits).coerceAtLeast(1f)
+        val rowGap = gap + dimens.rowGap * density
+        val unitHeight = ((availableHeight - (rowCount - 1) * rowGap) / rowUnits).coerceAtLeast(1f)
 
         val newRects = ArrayList<Pair<Key, RectF>>(40)
         val rows = ArrayList<MutableList<Pair<Key, RectF>>>(spec.rows.size)
@@ -566,7 +606,7 @@ class KeyboardView @JvmOverloads constructor(
                 x += w + gap
             }
             rows.add(rowRects)
-            y += rowHeight + gap
+            y += rowHeight + rowGap
         }
         keyRects = newRects
         // Tile the whole key area: adjacent keys meet at the midpoint of the
@@ -586,7 +626,20 @@ class KeyboardView @JvmOverloads constructor(
             }
         }
         keyTouchRects = touchRects
+        val radius = dimens.keyRadius * density
+        faces = Array(newRects.size) { i -> Face(newRects[i].first, newRects[i].second, radius) }
+        facesDirty = true
+        forgetPresses()
+        layoutStrip(width, height)
+    }
 
+    /** The bar above the keys, and the clipboard that opens in their place. */
+    private fun layoutStrip(width: Int, height: Int) {
+        stripDirty = false
+        val density = resources.displayMetrics.density
+        val topBar = dimens.topBar * density
+        val sidePad = dimens.sidePad * density
+        val leftEdge = (width - keyAreaWidth) * (alignment + 1) / 2f
         val rightEdge = leftEdge + keyAreaWidth
         val micCx = rightEdge - dimens.topBarMicCenterFromRight * density
         val gearCx = rightEdge - dimens.topBarGearCenterFromRight * density
@@ -649,41 +702,159 @@ class KeyboardView @JvmOverloads constructor(
         clipScroll = clipScroll.coerceAtMost(maxClipScroll)
     }
 
-    // Rasterise the blur once per key shape. A software mask also works on older GPUs.
-    private val shadows = object : android.util.LruCache<Triple<Int, Int, Float>, Bitmap>(1024 * 1024) {
-        override fun sizeOf(key: Triple<Int, Int, Float>, value: Bitmap) = value.allocationByteCount
-    }
-    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val darkBase get() = Color.red(palette.background) < 128
+    private val textFace = font(R.font.parakey_text, "sans-serif")
+    private val mediumFace = font(R.font.parakey_medium, "sans-serif-medium")
 
-    private fun drawSurface(canvas: Canvas, r: RectF, radius: Float, color: Int, pressed: Boolean) {
-        val d = resources.displayMetrics.density
-        val accent = color == palette.accent || color == palette.accentPressed
-        if (!pressed && palette.background != Color.BLACK) {
-            val w = kotlin.math.ceil(r.width()).toInt().coerceAtLeast(1)
-            val h = kotlin.math.ceil(r.height()).toInt().coerceAtLeast(1)
-            val shape = Triple(w, h, radius)
-            val pad = kotlin.math.ceil(7*d).toInt()
-            val mask = shadows.get(shape) ?: Bitmap.createBitmap(w+2*pad, h+2*pad, Bitmap.Config.ALPHA_8).also {
-                val blur = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    maskFilter = BlurMaskFilter(3*d, BlurMaskFilter.Blur.NORMAL)
-                }
-                Canvas(it).drawRoundRect(pad.toFloat(), pad.toFloat(), (pad+w).toFloat(), (pad+h).toFloat(),
-                    radius, radius, blur)
-                shadows.put(shape, it)
+    private fun font(id: Int, fallback: String): Typeface =
+        runCatching { resources.getFont(id) }.getOrNull() ?: Typeface.create(fallback, Typeface.NORMAL)
+
+    /** One key, measured and coloured, so that drawing it needs no decisions. */
+    private class Face(val key: Key, val rect: RectF, radius: Float) {
+        val shape = Path().setSoftRect(rect.left, rect.top, rect.right, rect.bottom, radius)
+        var fill = 0
+        var pressed = 0
+        var ink = 0
+        var icon = KeyIcon.NONE
+        var label = ""
+        var typeface: Typeface? = null
+        var size = 0f
+        var baseline = 0f
+        var releasedAt = 0L
+    }
+
+    private var faces = emptyArray<Face>()
+    private var facesDirty = true
+    private val layer = if (Build.VERSION.SDK_INT >= 29) KeyLayer() else null
+
+    private fun prepareFaces() {
+        facesDirty = false
+        if (Build.VERSION.SDK_INT >= 29) layer?.forget()
+        val density = resources.displayMetrics.density
+        for (face in faces) {
+            val key = face.key
+            face.fill = when {
+                key.accent -> palette.accent
+                key.special -> palette.special
+                key.numberRow -> palette.digit
+                else -> palette.key
             }
-            shadowPaint.color = palette.shadow
-            canvas.drawBitmap(mask, r.left-pad, r.top-pad+1.25f*d, shadowPaint)
+            face.pressed = when {
+                key.accent -> palette.accentPressed
+                key.special -> palette.specialPressed
+                else -> palette.keyPressed
+            }
+            val named = key.action == KeyAction.ENTER && enterLabel.isNotEmpty()
+            face.icon = when {
+                named -> KeyIcon.NONE
+                key.action != KeyAction.SHIFT -> key.icon
+                shift == ShiftState.CAPS -> KeyIcon.CAPS
+                shift == ShiftState.ON -> KeyIcon.SHIFTED
+                else -> KeyIcon.SHIFT
+            }
+            face.ink = when {
+                key.accent -> palette.onAccent
+                key.action == KeyAction.SHIFT && shift != ShiftState.OFF -> palette.accent
+                key.action == KeyAction.SPACE -> palette.hint
+                else -> palette.text
+            }
+            if (face.icon != KeyIcon.NONE) continue
+            face.label = when {
+                named -> enterLabel
+                key.action == KeyAction.SPACE -> "space"
+                else -> KeyboardLayouts.displayLabel(key, page, shift)
+            }
+            face.typeface = if (key.special) mediumFace else textFace
+            var size = density * when {
+                page == KeyboardPage.EMOJI && !key.special && key.action == KeyAction.CHARACTER -> dimens.emojiSize
+                key.action == KeyAction.SPACE -> 14f
+                page == KeyboardPage.NUMBER && key.action == KeyAction.CHARACTER -> 29f
+                key.special -> dimens.specialSize
+                key.numberRow -> dimens.letterSize * .82f
+                else -> dimens.letterSize
+            }
+            size = min(size, face.rect.height() * .76f)
+            textPaint.typeface = face.typeface
+            textPaint.textSize = size
+            if (named) {
+                size *= min(1f, (face.rect.width() - 8 * density) / textPaint.measureText(face.label))
+                textPaint.textSize = size
+            }
+            face.size = size
+            face.baseline = face.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f
         }
+    }
+
+    private fun drawFace(canvas: Canvas, face: Face, fill: Int) {
         paint.style = Paint.Style.FILL
-        paint.color = if (accent || pressed) color else colorWithAlpha(color, if (darkBase) 195 else 208)
-        canvas.drawRoundRect(r, radius, radius, paint)
+        paint.color = fill
+        canvas.drawPath(face.shape, paint)
+        val ink = if (cursorMode) colorWithAlpha(face.ink, 70) else face.ink
+        val rect = face.rect
+        if (face.icon != KeyIcon.NONE) {
+            val density = resources.displayMetrics.density
+            val size = min(23f * density, min(rect.width(), rect.height()) * .62f)
+            drawIcon(canvas, face.icon, rect.centerX(), rect.centerY(), size, ink)
+        } else if (face.label.isNotEmpty()) {
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.typeface = face.typeface
+            textPaint.textSize = face.size
+            textPaint.color = ink
+            canvas.drawText(face.label, rect.centerX(), face.baseline, textPaint)
+        }
+    }
+
+    private fun drawRestingKeys(canvas: Canvas) {
+        val drop = resources.displayMetrics.density
+        paint.style = Paint.Style.FILL
+        paint.color = palette.shadow
+        if (Color.alpha(palette.shadow) > 0) {
+            canvas.save()
+            canvas.translate(0f, drop)
+            for (face in faces) canvas.drawPath(face.shape, paint)
+            canvas.restore()
+        }
+        for (face in faces) drawFace(canvas, face, face.fill)
+    }
+
+    private fun isDown(key: Key): Boolean {
+        if (pressedKey == key) return true
+        if (secondaryPresses.isEmpty()) return false
+        return secondaryPresses.values.any { it.first == key }
+    }
+
+    private fun faceOf(key: Key?): Face? = if (key == null) null else faces.firstOrNull { it.key == key }
+
+    private fun animated() = android.animation.ValueAnimator.areAnimatorsEnabled()
+
+    private fun markReleased(key: Key) {
+        if (!privateField && animated()) faceOf(key)?.releasedAt = SystemClock.uptimeMillis()
+    }
+
+    private fun forgetPresses() {
+        bubble = null
+        for (face in faces) face.releasedAt = 0L
+    }
+
+    /** Only the keys being touched, and the ones just let go, are drawn on top of the resting picture. */
+    private fun drawTouchedKeys(canvas: Canvas, now: Long) {
+        for (face in faces) {
+            if (isDown(face.key)) {
+                drawFace(canvas, face, face.pressed)
+            } else if (face.releasedAt > 0L) {
+                val gone = (now - face.releasedAt) / RELEASE_MS
+                if (gone >= 1f) face.releasedAt = 0L else {
+                    drawFace(canvas, face, mix(face.pressed, face.fill, easeOut(gone)))
+                    postInvalidateOnAnimation()
+                }
+            }
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0) return
-        if (geometryDirty) layoutGeometry(width, height)
+        settleLayout()
+        if (facesDirty) prepareFaces()
         canvas.drawColor(palette.background)
         when {
             clipboardMode && search == null -> drawClipboardPanel(canvas)
@@ -692,157 +863,145 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     private fun drawKeyboard(canvas: Canvas) {
-        textPaint.isFakeBoldText = false
         val panel = search
-        val d = resources.displayMetrics.density
+        val density = resources.displayMetrics.density
+        val now = SystemClock.uptimeMillis()
+        val strip = dimens.topBar * density
+        val entered = if (canvas.isHardwareAccelerated && animated()) easeOut((now - stripChangedAt) / 200f) else 1f
+        val saved = canvas.saveCount
+        if (entered < 1f) {
+            canvas.saveLayerAlpha(0f, 0f, width.toFloat(), strip, (entered * 255).toInt())
+            canvas.translate(0f, (1 - entered) * 5 * density)
+            postInvalidateOnAnimation()
+        }
         when {
-            panel != null -> panel.draw(canvas, palette, width, dimens.topBar*d, d)
-            voiceMode -> drawVoiceBar(canvas)
+            panel != null -> panel.draw(canvas, palette, width, strip, density, mediumFace)
+            voiceMode -> drawVoiceBar(canvas, now)
             page == KeyboardPage.EMOJI && !privateField -> {
                 textPaint.textAlign = Paint.Align.CENTER
+                textPaint.typeface = mediumFace
                 textPaint.color = palette.accent
-                textPaint.textSize = 15*d
-                canvas.drawText("Search emoji", width/2f, (dimens.topBar*d-textPaint.ascent()-textPaint.descent())/2, textPaint)
+                textPaint.textSize = 15 * density
+                canvas.drawText("Search emoji", width / 2f, middle(strip / 2), textPaint)
             }
             else -> drawTopBar(canvas)
         }
-        val density = resources.displayMetrics.density
-        val radius = dimens.keyRadius * density
+        canvas.restoreToCount(saved)
 
-        val fade = 1f - (SystemClock.uptimeMillis() - liftedAt) / 82f
-        if (fade <= 0f) lifted = null else if (lifted != null) postInvalidateOnAnimation()
-        for ((key, rect) in keyRects) {
-            val pressed = pressedKey?.stableId == key.stableId || secondaryPresses.values.any { it.first == key }
-            val bg = when {
-                key.accent -> if (pressed) palette.accentPressed else palette.accent
-                pressed -> if (key.special) palette.specialPressed else palette.keyPressed
-                key.special -> palette.special
-                else -> palette.key
-            }
-            val fill = if (key == lifted && !pressed && fade > 0f) {
-                releaseColors.evaluate(fade, bg, palette.keyPressed) as Int
-            } else bg
-            drawSurface(canvas, rect, radius, fill, pressed)
+        if (Build.VERSION.SDK_INT >= 29 && layer != null && canvas.isHardwareAccelerated) {
+            layer.draw(canvas, width, height) { drawRestingKeys(it) }
+        } else drawRestingKeys(canvas)
+        drawTouchedKeys(canvas, now)
 
-            val actionLabel = key.action == KeyAction.ENTER && enterLabel.isNotEmpty()
-            val label = when {
-                actionLabel -> enterLabel
-                key.action == KeyAction.SPACE -> "space"
-                else -> KeyboardLayouts.displayLabel(key, page, shift)
-            }
-            if (key.icon != KeyIcon.NONE && !actionLabel) {
-                val iconColor = when {
-                    key.accent -> palette.onAccent
-                    key.action == KeyAction.SHIFT && shift != ShiftState.OFF -> palette.accent
-                    else -> palette.text
-                }
-                val drawnIcon = if (key.action == KeyAction.SHIFT && shift == ShiftState.CAPS) KeyIcon.CAPS else key.icon
-                drawIcon(canvas, drawnIcon, rect.centerX(), rect.centerY(), min(rect.width(), rect.height()) * 0.46f, iconColor)
-            } else if (label.isNotEmpty()) {
-                textPaint.color = if (key.accent) palette.onAccent else palette.text
-                textPaint.typeface = if (key.special) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.create("sans-serif", Typeface.NORMAL)
-                textPaint.textSize = when {
-                    page == KeyboardPage.EMOJI -> dimens.emojiSize * density
-                    key.action == KeyAction.SPACE -> 13f * density
-                    page == KeyboardPage.NUMBER && key.action == KeyAction.CHARACTER -> 30f * density
-                    key.special -> dimens.specialSize * density
-                    else -> dimens.letterSize * density
-                }
-                textPaint.isFakeBoldText = false
-                textPaint.textSize = min(textPaint.textSize, rect.height() * .76f)
-                if (actionLabel) textPaint.textSize *= min(1f, (rect.width() - 5*density) / textPaint.measureText(label))
-                textPaint.textAlign = Paint.Align.CENTER
-                if (key.action == KeyAction.SPACE) textPaint.color = palette.hint
-                val baseline = rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f
-                canvas.drawText(label, rect.centerX(), baseline, textPaint)
-            }
-        }
-
-        if (gliding) {
-            paint.color = colorWithAlpha(palette.accent, 160)
-            paint.strokeWidth = 5 * density
-            for (i in 1 until trace.size) {
-                val a = trace[i-1]
-                val b = trace[i]
-                canvas.drawLine(a.x, a.y, b.x, b.y, paint)
-            }
-        } else if (alternatePopup != null) {
-            drawAlternatePopup(canvas)
-        } else {
-            drawKeyPreview(canvas)
-        }
+        drawTrail(canvas, now)
+        if (alternatePopup != null) drawAlternatePopup(canvas, now) else drawBubble(canvas, now)
         if (cursorMode) drawCursorHint(canvas)
+    }
+
+    /** The baseline that centres the current text on [y]. */
+    private fun middle(y: Float) = y - (textPaint.descent() + textPaint.ascent()) / 2f
+
+    private val card = Path()
+
+    private fun drawCard(canvas: Canvas, r: RectF, radius: Float, fill: Int, edge: Boolean = true) {
+        paint.style = Paint.Style.FILL
+        card.setSoftRect(r.left, r.top, r.right, r.bottom, radius)
+        if (edge && Color.alpha(palette.shadow) > 0) {
+            val drop = resources.displayMetrics.density
+            paint.color = palette.shadow
+            canvas.translate(0f, drop)
+            canvas.drawPath(card, paint)
+            canvas.translate(0f, -drop)
+        }
+        paint.color = fill
+        canvas.drawPath(card, paint)
+    }
+
+    /** A surface held above the keys: the letter you are pressing, or its accents. */
+    private fun drawRaised(canvas: Canvas, r: RectF, radius: Float) {
+        val density = resources.displayMetrics.density
+        paint.style = Paint.Style.FILL
+        for (step in 3 downTo 1) {
+            val spread = step * density
+            card.setSoftRect(r.left - spread, r.top - spread + 2 * density, r.right + spread, r.bottom + spread + 2 * density, radius + spread)
+            paint.color = palette.lift
+            canvas.drawPath(card, paint)
+        }
+        drawCard(canvas, r, radius, palette.raised, edge = false)
     }
 
     private fun drawTopBar(canvas: Canvas) {
         val density = resources.displayMetrics.density
-        val radius = dimens.suggestionHeight * density / 2f
-        paint.color = colorWithAlpha(palette.suggestionBg, 142)
-        paint.style = Paint.Style.FILL
-        if (suggestionRects.isEmpty()) canvas.drawRoundRect(suggestionRect, radius, radius, paint)
-
         if (suggestionRects.isNotEmpty() && (!undoAvailable || swipeChoices)) {
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = 15.5f * density
+            paint.style = Paint.Style.FILL
             for (i in suggestionRects.indices) {
                 val rect = suggestionRects[i]
-                paint.color = colorWithAlpha(palette.hint, 62)
-                paint.style = Paint.Style.FILL
-                if (i > 0) canvas.drawRect(rect.left-3*density, rect.top+6*density, rect.left-2*density, rect.bottom-6*density, paint)
-                textPaint.textAlign = Paint.Align.CENTER
-                textPaint.color = palette.text
-                textPaint.textSize = 14f * density
-                textPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                val label = TextUtils.ellipsize(suggestions[i], textPaint, rect.width() - 8f * density, TextUtils.TruncateAt.END).toString()
-                canvas.drawText(label, rect.centerX(), rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f, textPaint)
+                if (pressedTopBar == "suggestion" && pressedSuggestionRect == rect) {
+                    drawCard(canvas, rect, 10 * density, palette.special, edge = false)
+                } else if (i > 0) {
+                    paint.color = colorWithAlpha(palette.hint, 60)
+                    canvas.drawRect(rect.left - 3.5f * density, rect.top + 7 * density, rect.left - 2.5f * density, rect.bottom - 7 * density, paint)
+                }
+                textPaint.typeface = if (i == 0) mediumFace else textFace
+                textPaint.color = if (i == 0) palette.text else palette.suggestionText
+                val word = suggestions[i]
+                val room = rect.width() - 10 * density
+                val label = if (textPaint.measureText(word) <= room) word else
+                    TextUtils.ellipsize(word, textPaint, room, TextUtils.TruncateAt.END).toString()
+                canvas.drawText(label, rect.centerX(), middle(rect.centerY()), textPaint)
             }
         } else {
             textPaint.textAlign = Paint.Align.LEFT
-            textPaint.textSize = 12.5f * density
-            textPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            textPaint.textSize = 14f * density
+            textPaint.typeface = textFace
             textPaint.color = palette.suggestionText
-            val left = suggestionRect.left + 14f * density
-            val right = if (undoAvailable) undoRect.left - 4f * density else suggestionRect.right - 8f * density
-            val avail = (right - left).coerceAtLeast(0f)
-            val shown = TextUtils.ellipsize(statusText, textPaint, avail, TextUtils.TruncateAt.END).toString()
-            val baseline = suggestionRect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f
-            canvas.drawText(shown, left, baseline, textPaint)
+            val left = suggestionRect.left + 12 * density
+            val right = if (undoAvailable) undoRect.left - 6 * density else suggestionRect.right - 4 * density
+            val shown = TextUtils.ellipsize(statusText, textPaint, (right - left).coerceAtLeast(0f), TextUtils.TruncateAt.END).toString()
+            canvas.drawText(shown, left, middle(suggestionRect.centerY()), textPaint)
         }
 
         if (undoAvailable) {
-            val undoBg = RectF(undoRect)
-            paint.color = colorWithAlpha(palette.accent, 28)
-            canvas.drawRoundRect(undoBg, undoBg.height() / 2f, undoBg.height() / 2f, paint)
+            drawCard(canvas, undoRect, 10 * density,
+                colorWithAlpha(palette.accent, if (pressedTopBar == "undo") 70 else 34), edge = false)
             textPaint.textAlign = Paint.Align.CENTER
             textPaint.color = palette.accent
-            textPaint.textSize = 11f * density
-            textPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            canvas.drawText("UNDO", undoBg.centerX(), undoBg.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f, textPaint)
+            textPaint.textSize = 14f * density
+            textPaint.typeface = mediumFace
+            canvas.drawText("Undo", undoRect.centerX(), middle(undoRect.centerY()), textPaint)
         }
 
-        paint.color = if (micEnabled) palette.accent else palette.special
-        canvas.drawCircle(micRect.centerX(), micRect.centerY(), micRect.width() / 2f, paint)
-        drawIcon(
-            canvas,
-            KeyIcon.MIC,
-            micRect.centerX(),
-            micRect.centerY(),
-            micRect.width() * 0.56f,
-            if (micEnabled) palette.onAccent else palette.hint,
-        )
+        val held = pressedTopBar == "mic"
+        paint.style = Paint.Style.FILL
+        paint.color = if (!micEnabled) palette.special else if (held) palette.accentPressed else palette.accent
+        val r = micRect.width() / 2 * if (held) .94f else 1f
+        canvas.drawCircle(micRect.centerX(), micRect.centerY(), r, paint)
+        drawIcon(canvas, KeyIcon.MIC, micRect.centerX(), micRect.centerY(), 20 * density,
+            if (micEnabled) palette.onAccent else palette.hint)
         if (!micEnabled) {
             paint.color = palette.hint
-            paint.strokeWidth = 2f * density
-            paint.style = Paint.Style.STROKE
-            canvas.drawLine(
-                micRect.left + micRect.width() * 0.2f,
-                micRect.bottom - micRect.height() * 0.2f,
-                micRect.right - micRect.width() * 0.2f,
-                micRect.top + micRect.height() * 0.2f,
-                paint,
-            )
+            paint.strokeWidth = 1.75f * density
+            val reach = 7.5f * density
+            canvas.drawLine(micRect.centerX() - reach, micRect.centerY() + reach, micRect.centerX() + reach, micRect.centerY() - reach, paint)
         }
+        if (!privateField) drawTool(canvas, KeyIcon.CLIP, clipRect, "clip")
+        drawTool(canvas, KeyIcon.GEAR, gearRect, "gear")
+    }
 
-        if (!privateField) drawIcon(canvas, KeyIcon.CLIP, clipRect.centerX(), clipRect.centerY(), clipRect.width() * 0.52f, palette.hint)
-        drawIcon(canvas, KeyIcon.GEAR, gearRect.centerX(), gearRect.centerY(), gearRect.width() * 0.52f, palette.hint)
+    private fun drawTool(canvas: Canvas, icon: KeyIcon, rect: RectF, name: String) {
+        if (pressedTopBar == name) {
+            paint.style = Paint.Style.FILL
+            paint.color = palette.special
+            canvas.drawCircle(rect.centerX(), rect.centerY(), rect.width() / 2, paint)
+        }
+        drawIcon(canvas, icon, rect.centerX(), rect.centerY(), 22 * resources.displayMetrics.density, palette.suggestionText)
+    }
+
+    private fun drawIcon(canvas: Canvas, icon: KeyIcon, cx: Float, cy: Float, size: Float, color: Int) {
+        paint.color = color
+        KeyIcons.draw(canvas, icon, cx, cy, size, 1.75f * resources.displayMetrics.density, paint)
     }
 
     private fun clipText(name: String): String = if (name == "current") clipboardPreview else
@@ -855,7 +1014,7 @@ class KeyboardView @JvmOverloads constructor(
         textPaint.isFakeBoldText = false
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.textSize = 18*d
-        textPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textPaint.typeface = mediumFace
         textPaint.color = palette.text
         canvas.drawText("Clipboard", 16*d, cy-(textPaint.ascent()+textPaint.descent())/2, textPaint)
         if (clipboardItems.isNotEmpty()) {
@@ -881,13 +1040,14 @@ class KeyboardView @JvmOverloads constructor(
             if (name == "close" || rect.bottom < close.bottom+clipScroll || rect.top > height+clipScroll) continue
             val current = name == "current"
             val color = if (name == clipboardDown) palette.keyPressed else palette.key
-            drawSurface(canvas, rect, 16*d, color, name == clipboardDown)
+            drawCard(canvas, rect, 14*d, color, name != clipboardDown)
             var left = rect.left + 14*d
             if (current) {
-                drawIcon(canvas, KeyIcon.CLIP, left+8*d, rect.centerY(), 19*d, palette.accent)
+                drawIcon(canvas, KeyIcon.CLIP, left+8*d, rect.centerY(), 21*d, palette.accent)
                 left += 29*d
             }
-            textPaint.typeface = Typeface.create(if (current) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+            textPaint.typeface = if (current) mediumFace else textFace
+            textPaint.color = palette.text
             val text = if (current && sensitiveClip) "Paste sensitive clip" else clipText(name).take(512).replace('\n', ' ')
             val room = rect.right - left - 12*d
             val n = textPaint.breakText(text, true, room, null)
@@ -911,216 +1071,158 @@ class KeyboardView @JvmOverloads constructor(
         canvas.restore()
     }
 
-    private fun drawKeyPreview(canvas: Canvas) {
-        val key = pressedKey ?: return
-        val rect = pressedRect ?: return
-        if (privateField || voiceMode || page == KeyboardPage.NUMBER || key.action != KeyAction.CHARACTER || key.special || page == KeyboardPage.EMOJI) return
-        if (!previews) return
-        val density = resources.displayMetrics.density
-        val radius = 8f * density
-        val previewW = max(rect.width(), 42f * density)
-        val previewH = min(46f * density, rect.top - 5f * density)
-        val cx = rect.centerX().coerceIn(previewW/2, max(previewW/2, width - previewW/2))
-        val top = (rect.top - previewH - 5f * density).coerceAtLeast(0f)
-        val preview = RectF(cx - previewW / 2f, top, cx + previewW / 2f, top + previewH)
-        // Clear obscured labels as a unit to keep letters from peeking around the popup.
-        if (top < suggestionRect.bottom) {
-            paint.style = Paint.Style.FILL
-            paint.color = palette.background
-            if (suggestionRects.isEmpty() && RectF.intersects(preview, suggestionRect)) {
-                canvas.drawRect(suggestionRect, paint)
-            }
-            for (slot in suggestionRects) {
-                if (RectF.intersects(preview, slot)) canvas.drawRect(slot, paint)
-            }
-            for (target in listOf(micRect, gearRect, clipRect)) {
-                if (RectF.intersects(preview, target)) canvas.drawRect(target, paint)
-            }
+    private var bubble: Face? = null
+    private var bubbleLabel = ""
+    private var bubbleAt = 0L
+    private var bubbleLeftAt = 0L
+    private val bubbleBounds = RectF()
+
+    private fun shownInBubble(key: Key?) = key != null && previews && !gliding && !cursorMode && !privateField &&
+        !voiceMode && page != KeyboardPage.NUMBER && page != KeyboardPage.EMOJI &&
+        key.action == KeyAction.CHARACTER && !key.special
+
+    /** The letter under your finger. It grows out of its key, and stays a moment after you let go. */
+    private fun drawBubble(canvas: Canvas, now: Long) {
+        val target = if (shownInBubble(pressedKey)) faceOf(pressedKey) else null
+        if (target != null && target !== bubble || target != null && bubbleLeftAt > 0L) {
+            bubbleAt = if (bubble == null || bubbleLeftAt > 0L) now else 0L
+            bubble = target
+            bubbleLabel = target.label
+            bubbleLeftAt = 0L
+        } else if (target == null && bubble != null && bubbleLeftAt == 0L) {
+            bubbleLeftAt = now
         }
-        paint.color = palette.shadow
-        paint.style = Paint.Style.FILL
-        canvas.drawRoundRect(
-            preview.left,
-            preview.top + 3f * density,
-            preview.right,
-            preview.bottom + 3f * density,
-            radius,
-            radius,
-            paint,
-        )
-        paint.color = palette.key
-        canvas.drawRoundRect(preview, radius, radius, paint)
+        val face = bubble ?: return
+        val moves = canvas.isHardwareAccelerated && animated()
+        var alpha = 1f
+        if (bubbleLeftAt > 0L) {
+            alpha = if (moves) 1f - easeOut((now - bubbleLeftAt - BUBBLE_HOLD_MS) / BUBBLE_FADE_MS) else 0f
+            if (alpha <= .01f) {
+                bubble = null
+                return
+            }
+            postInvalidateOnAnimation()
+        }
+        val grown = if (moves && now - bubbleAt < 400) spring(now - bubbleAt).also { postInvalidateOnAnimation() } else 1f
+        val density = resources.displayMetrics.density
+        val rect = face.rect
+        val w = max(rect.width() + 12 * density, 46 * density)
+        val h = 52 * density
+        val cx = rect.centerX().coerceIn(w / 2 + 2 * density, max(w / 2 + 2 * density, width - w / 2 - 2 * density))
+        val bottom = max(rect.top - 5 * density, h + 2 * density)
+        bubbleBounds.set(cx - w / 2, bottom - h, cx + w / 2, bottom)
+        val saved = if (alpha < 1f) canvas.saveLayerAlpha(bubbleBounds.left - 8 * density, bubbleBounds.top - 8 * density,
+            bubbleBounds.right + 8 * density, bubbleBounds.bottom + 8 * density, (alpha * 255).toInt()) else canvas.save()
+        val scale = .84f + .16f * grown
+        canvas.scale(scale, scale, cx, bottom)
+        drawRaised(canvas, bubbleBounds, 12 * density)
         textPaint.color = palette.text
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = 26f * density
-        textPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        textPaint.isFakeBoldText = false
-        val label = KeyboardLayouts.displayLabel(key, page, shift)
-        canvas.drawText(label, preview.centerX(), preview.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f, textPaint)
+        textPaint.textSize = 28 * density
+        textPaint.typeface = textFace
+        canvas.drawText(bubbleLabel, cx, middle(bubbleBounds.centerY()), textPaint)
+        canvas.restoreToCount(saved)
     }
 
-    private fun drawVoiceBar(canvas: Canvas) {
+    private val trail = Path()
+    private var trailLeftAt = 0L
+
+    private fun drawTrail(canvas: Canvas, now: Long) {
+        var alpha = 165
+        if (gliding) {
+            // One line through the middles of the samples, so joins are never darker than the rest.
+            trail.rewind()
+            val from = max(0, trace.size - 90)
+            trail.moveTo(trace[from].x, trace[from].y)
+            for (i in from + 1 until trace.size) {
+                val a = trace[i - 1]
+                val b = trace[i]
+                trail.quadTo(a.x, a.y, (a.x + b.x) / 2, (a.y + b.y) / 2)
+            }
+            trailLeftAt = 0L
+        } else {
+            if (trailLeftAt == 0L) return
+            val gone = (now - trailLeftAt) / 170f
+            if (gone >= 1f || !animated() || trail.isEmpty) {
+                trailLeftAt = 0L
+                trail.rewind()
+                return
+            }
+            alpha = (alpha * (1 - easeOut(gone))).toInt()
+            postInvalidateOnAnimation()
+        }
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 6 * resources.displayMetrics.density
+        paint.color = colorWithAlpha(palette.accent, alpha)
+        canvas.drawPath(trail, paint)
+        paint.style = Paint.Style.FILL
+    }
+
+    private fun drawVoiceBar(canvas: Canvas, now: Long) {
         val d = resources.displayMetrics.density
         val y = micRect.centerY()
         val x = cancelRect.centerX()
+        val moves = animated()
         paint.style = Paint.Style.FILL
-        paint.color = palette.special
-        canvas.drawCircle(x, y, 17*d, paint)
+        paint.color = if (pressedTopBar == "cancel") palette.specialPressed else palette.special
+        canvas.drawCircle(x, y, 17 * d, paint)
         paint.color = palette.text
-        paint.strokeWidth = 2*d
-        canvas.drawLine(x-5*d, y-5*d, x+5*d, y+5*d, paint)
-        canvas.drawLine(x-5*d, y+5*d, x+5*d, y-5*d, paint)
-        textPaint.textSize = 14*d
+        paint.strokeWidth = 1.75f * d
+        canvas.drawLine(x - 5 * d, y - 5 * d, x + 5 * d, y + 5 * d, paint)
+        canvas.drawLine(x - 5 * d, y + 5 * d, x + 5 * d, y - 5 * d, paint)
+        textPaint.textSize = 15 * d
         textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = palette.text
-        textPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        val left = cancelRect.right + 8*d
-        val room = (micRect.left - left - 16*d).coerceAtLeast(0f)
+        textPaint.typeface = mediumFace
+        val left = cancelRect.right + 4 * d
+        val room = (micRect.left - left - 16 * d).coerceAtLeast(0f)
         val label = TextUtils.ellipsize(statusText, textPaint, room, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(label, left, y-(textPaint.ascent()+textPaint.descent())/2, textPaint)
-        paint.color = palette.accent
-        if (recording) {
-            val start = left + textPaint.measureText(label) + 14*d
-            val count = ((micRect.left - start - 10*d)/(5*d)).toInt().coerceIn(0, amplitudes.size)
-            paint.strokeWidth = 3*d
-            for (i in 0 until count) {
-                val level = amplitudes[(amplitudeIndex + amplitudes.size - count + i) % amplitudes.size]
-                val h = (1 + 11*level)*d
-                canvas.drawLine(start+i*5*d, y-h, start+i*5*d, y+h, paint)
-            }
-            canvas.drawCircle(micRect.centerX(), y, micRect.width()/2, paint)
-            paint.color = palette.onAccent
-            val cx = micRect.centerX()
-            canvas.drawRoundRect(cx-6*d, y-6*d, cx+6*d, y+6*d, 2*d, 2*d, paint)
-        } else if (processing) {
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 3*d
-            val cx = micRect.centerX()
-            canvas.drawArc(cx-10*d, y-10*d, cx+10*d, y+10*d,
-                (SystemClock.uptimeMillis() % 1000) * .36f, 250f, false, paint)
-            paint.style = Paint.Style.FILL
-            postInvalidateDelayed(40)
-        }
-    }
+        canvas.drawText(label, left, middle(y), textPaint)
 
-    private fun drawIcon(canvas: Canvas, icon: KeyIcon, cx: Float, cy: Float, size: Float, color: Int) {
-        val density = resources.displayMetrics.density
-        paint.color = color
-        paint.strokeWidth = max(1.6f * density, size * 0.075f)
-        paint.style = Paint.Style.STROKE
-        paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeJoin = Paint.Join.ROUND
-        when (icon) {
-            KeyIcon.NONE -> Unit
-            KeyIcon.SHIFT, KeyIcon.CAPS -> {
-                paint.style = if (icon == KeyIcon.CAPS) Paint.Style.FILL_AND_STROKE else Paint.Style.FILL
-                path.reset()
-                path.moveTo(cx, cy - size * 0.48f)
-                path.lineTo(cx + size * 0.48f, cy + size * 0.02f)
-                path.lineTo(cx + size * 0.19f, cy + size * 0.02f)
-                path.lineTo(cx + size * 0.19f, cy + size * 0.46f)
-                path.lineTo(cx - size * 0.19f, cy + size * 0.46f)
-                path.lineTo(cx - size * 0.19f, cy + size * 0.02f)
-                path.lineTo(cx - size * 0.48f, cy + size * 0.02f)
-                path.close()
-                canvas.drawPath(path, paint)
-                if (icon == KeyIcon.CAPS) {
-                    paint.style = Paint.Style.STROKE
-                    canvas.drawLine(cx - size * 0.36f, cy + size * 0.62f, cx + size * 0.36f, cy + size * 0.62f, paint)
-                }
+        // Newest sound on the right. Quiet is a row of dots, and speech stands up out of it.
+        val step = 5 * d
+        val start = left + textPaint.measureText(label) + 16 * d
+        val end = micRect.left - 14 * d
+        val count = ((end - start) / step).toInt().coerceIn(0, amplitudes.size - 1)
+        val slide = if (moves && recording) ((now - amplitudeAt) / AMPLITUDE_MS).coerceIn(0f, 1f) else 1f
+        val wave = (now % 1400) / 1400f * (count + 12) - 6
+        paint.strokeWidth = 2.5f * d
+        for (i in 0..count) {
+            val at = end - (count - i) * step + (if (recording) (1 - slide) * step else 0f)
+            if (at < start || at > end + .5f) continue
+            var h = .1f * d
+            if (recording) {
+                val level = amplitudes[(amplitudeIndex - 1 - (count - i) + 2 * amplitudes.size) % amplitudes.size]
+                val height = Math.pow(level.toDouble(), .8).toFloat() * 13 * d
+                h += if (i == count) height * easeOut(slide) else height
+            } else if (processing && moves) {
+                val off = i - wave
+                h += 5 * d * kotlin.math.exp(-off * off / 9)
             }
-            KeyIcon.BACKSPACE -> {
-                path.reset()
-                path.moveTo(cx + size * 0.42f, cy - size * 0.36f)
-                path.lineTo(cx - size * 0.08f, cy - size * 0.36f)
-                path.lineTo(cx - size * 0.5f, cy)
-                path.lineTo(cx - size * 0.08f, cy + size * 0.36f)
-                path.lineTo(cx + size * 0.42f, cy + size * 0.36f)
-                canvas.drawPath(path, paint)
-                canvas.drawLine(cx + size * 0.02f, cy - size * 0.16f, cx + size * 0.24f, cy + size * 0.16f, paint)
-                canvas.drawLine(cx + size * 0.24f, cy - size * 0.16f, cx + size * 0.02f, cy + size * 0.16f, paint)
-            }
-            KeyIcon.ENTER -> {
-                path.reset()
-                path.moveTo(cx + size * 0.4f, cy - size * 0.34f)
-                path.lineTo(cx + size * 0.4f, cy + size * 0.2f)
-                path.lineTo(cx - size * 0.32f, cy + size * 0.2f)
-                canvas.drawPath(path, paint)
-                path.reset()
-                path.moveTo(cx - size * 0.02f, cy - size * 0.1f)
-                path.lineTo(cx - size * 0.36f, cy + size * 0.2f)
-                path.lineTo(cx - size * 0.02f, cy + size * 0.5f)
-                canvas.drawPath(path, paint)
-            }
-            KeyIcon.MIC -> {
-                val capsule = RectF(
-                    cx - size * 0.18f,
-                    cy - size * 0.46f,
-                    cx + size * 0.18f,
-                    cy + size * 0.12f,
-                )
-                paint.style = Paint.Style.FILL
-                canvas.drawRoundRect(capsule, size * 0.18f, size * 0.18f, paint)
-                paint.style = Paint.Style.STROKE
-                val arc = RectF(
-                    cx - size * 0.38f,
-                    cy - size * 0.18f,
-                    cx + size * 0.38f,
-                    cy + size * 0.34f,
-                )
-                canvas.drawArc(arc, 0f, 180f, false, paint)
-                canvas.drawLine(cx, cy + size * 0.34f, cx, cy + size * 0.52f, paint)
-                canvas.drawLine(cx - size * 0.22f, cy + size * 0.52f, cx + size * 0.22f, cy + size * 0.52f, paint)
-            }
-            KeyIcon.GEAR -> {
-                path.reset()
-                // Six broad teeth with a hollow centre, distinct from a brightness control.
-                for (tooth in 0 until 6) {
-                    for (point in 0 until 4) {
-                        val degrees = tooth * 60 + when (point) {
-                            0 -> -16
-                            1 -> -10
-                            2 -> 10
-                            else -> 16
-                        }
-                        val a = Math.toRadians(degrees.toDouble())
-                        val radius = size * if (point in 1..2) .53f else .39f
-                        val x = cx + radius * kotlin.math.sin(a).toFloat()
-                        val y = cy + radius * kotlin.math.cos(a).toFloat()
-                        if (tooth == 0 && point == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                    }
-                }
-                path.close()
-                canvas.drawPath(path, paint)
-                canvas.drawCircle(cx, cy, size * .15f, paint)
-            }
-            KeyIcon.CLIP -> {
-                val board = RectF(cx - size * 0.3f, cy - size * 0.36f, cx + size * 0.3f, cy + size * 0.42f)
-                paint.style = Paint.Style.STROKE
-                canvas.drawRoundRect(board, size * 0.1f, size * 0.1f, paint)
-                paint.style = Paint.Style.FILL
-                canvas.drawRoundRect(
-                    RectF(cx - size * 0.14f, cy - size * 0.46f, cx + size * 0.14f, cy - size * 0.3f),
-                    size * 0.06f,
-                    size * 0.06f,
-                    paint,
-                )
-                paint.style = Paint.Style.STROKE
-                canvas.drawLine(cx - size * 0.14f, cy - size * 0.02f, cx + size * 0.14f, cy - size * 0.02f, paint)
-                canvas.drawLine(cx - size * 0.14f, cy + size * 0.16f, cx + size * 0.08f, cy + size * 0.16f, paint)
-            }
-            KeyIcon.EMOJI -> {
-                canvas.drawCircle(cx, cy, size * 0.46f, paint)
-                paint.style = Paint.Style.FILL
-                canvas.drawCircle(cx - size * 0.16f, cy - size * 0.12f, size * 0.06f, paint)
-                canvas.drawCircle(cx + size * 0.16f, cy - size * 0.12f, size * 0.06f, paint)
-                paint.style = Paint.Style.STROKE
-                val smile = RectF(cx - size * 0.22f, cy - size * 0.04f, cx + size * 0.22f, cy + size * 0.3f)
-                canvas.drawArc(smile, 10f, 160f, false, paint)
-            }
+            val edge = ((at - start) / (6 * step)).coerceIn(.15f, 1f)
+            paint.color = colorWithAlpha(palette.accent, (255 * edge).toInt())
+            canvas.drawLine(at, y - h, at, y + h, paint)
         }
-        paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeJoin = Paint.Join.ROUND
+
+        val cx = micRect.centerX()
+        if (recording) {
+            val latest = amplitudes[(amplitudeIndex - 1 + amplitudes.size) % amplitudes.size]
+            loudness += (latest - loudness) * .18f
+            if (moves) {
+                paint.color = colorWithAlpha(palette.accent, 52)
+                canvas.drawCircle(cx, y, micRect.width() / 2 + loudness.coerceIn(0f, 1f) * 6 * d, paint)
+            }
+            paint.color = if (pressedTopBar == "mic") palette.accentPressed else palette.accent
+            canvas.drawCircle(cx, y, micRect.width() / 2, paint)
+            paint.color = palette.onAccent
+            card.setSoftRect(cx - 6 * d, y - 6 * d, cx + 6 * d, y + 6 * d, 2.5f * d)
+            canvas.drawPath(card, paint)
+        } else {
+            paint.color = colorWithAlpha(palette.accent, 40)
+            canvas.drawCircle(cx, y, micRect.width() / 2, paint)
+            drawIcon(canvas, KeyIcon.MIC, cx, y, 20 * d, palette.accent)
+        }
+        if (moves && (recording || processing)) postInvalidateOnAnimation()
     }
 
     private fun topBarTarget(x: Float, y: Float): String? {
@@ -1131,27 +1233,27 @@ class KeyboardView @JvmOverloads constructor(
         }
         if (y >= micRect.centerY() * 2) return null
         val slop = 8f * resources.displayMetrics.density
-        val candidates = listOf(
-            "mic" to micRect,
-            "gear" to gearRect,
-            "clip" to clipRect,
-        )
         var best: String? = null
         var bestDistance = Float.MAX_VALUE
-        for ((name, rect) in candidates) {
-            if (name == "clip" && privateField || name == "mic" && !micEnabled) continue
-            val expanded = RectF(rect)
-            expanded.inset(-slop, -slop)
-            if (!expanded.contains(x, y)) continue
-            val dx = x - rect.centerX()
-            val dy = y - rect.centerY()
-            val distance = hypot(dx, dy)
+        fun consider(name: String, rect: RectF) {
+            if (x < rect.left - slop || x >= rect.right + slop || y < rect.top - slop || y >= rect.bottom + slop) return
+            val distance = hypot(x - rect.centerX(), y - rect.centerY())
             if (distance < bestDistance) {
                 bestDistance = distance
                 best = name
             }
         }
+        if (micEnabled) consider("mic", micRect)
+        consider("gear", gearRect)
+        if (!privateField) consider("clip", clipRect)
         return best
+    }
+
+    private fun suggestionAt(x: Float, y: Float): Int {
+        val slop = 4f * resources.displayMetrics.density
+        return suggestionRects.indexOfFirst {
+            x >= it.left - slop && x < it.right + slop && y >= it.top - slop && y < it.bottom + slop
+        }
     }
 
     private val alternatesByKey: Map<String, List<String>> = mapOf(
@@ -1218,6 +1320,7 @@ class KeyboardView @JvmOverloads constructor(
     private fun beginCursorMode() {
         if (pressedKey?.action != KeyAction.SPACE) return
         cursorMode = true
+        keysChanged()
         longPressFired = true
         cursorAnchorX = lastDownX
         longFeedback()
@@ -1230,6 +1333,7 @@ class KeyboardView @JvmOverloads constructor(
         alternatePopup = options
         alternateSelected = -1
         layoutPopup(rect, options.size)
+        popupAt = SystemClock.uptimeMillis()
         longPressFired = true
         longFeedback()
         invalidate()
@@ -1295,6 +1399,7 @@ class KeyboardView @JvmOverloads constructor(
             listener?.onAlternate(options[index])
             if (shift == ShiftState.ON) {
                 shift = ShiftState.OFF
+                keysChanged()
             }
         } else if (key != null && anchor != null && anchor.contains(x, y)) {
             // A stationary long-press release on the key keeps the base character.
@@ -1315,6 +1420,7 @@ class KeyboardView @JvmOverloads constructor(
         alternateKey = null
         popupCells.clear()
         popupBounds.setEmpty()
+        if (cursorMode) keysChanged()
         cursorMode = false
         backspaceWordDeleted = false
         pressStartedOnBackspace = false
@@ -1358,83 +1464,55 @@ class KeyboardView @JvmOverloads constructor(
         }
     }
 
-    private fun playKeySound() {
-        try {
-            val manager = context.getSystemService(AudioManager::class.java) ?: return
-            if (manager.getStreamVolume(AudioManager.STREAM_SYSTEM) <= 0) return
-            manager.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD, 0.65f)
-            soundEvents++
-        } catch (_: Throwable) {
-            // Sound effects are best-effort; a silent device must never crash typing.
-        }
-    }
+    private fun playKeySound() = KeySound.play(context)
 
-    private fun drawAlternatePopup(canvas: Canvas) {
+    private var popupAt = 0L
+
+    private fun drawAlternatePopup(canvas: Canvas, now: Long) {
         val options = alternatePopup ?: return
         if (popupCells.isEmpty()) return
+        bubble = null
         val density = resources.displayMetrics.density
-        val radius = 11f * density
-        paint.style = Paint.Style.FILL
-        paint.color = palette.shadow
-        canvas.drawRoundRect(
-            popupBounds.left,
-            popupBounds.top + 3f * density,
-            popupBounds.right,
-            popupBounds.bottom + 3f * density,
-            radius,
-            radius,
-            paint,
-        )
-        paint.color = colorWithAlpha(palette.suggestionBg, 142)
-        canvas.drawRoundRect(popupBounds, radius, radius, paint)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = 1f * density
-        paint.color = palette.border
-        canvas.drawRoundRect(popupBounds, radius, radius, paint)
-        paint.style = Paint.Style.FILL
+        val saved = canvas.save()
+        if (canvas.isHardwareAccelerated && animated() && now - popupAt < 400) {
+            val scale = .9f + .1f * spring(now - popupAt)
+            val anchor = pressedRect?.centerX() ?: popupBounds.centerX()
+            canvas.scale(scale, scale, anchor.coerceIn(popupBounds.left, popupBounds.right), popupBounds.bottom)
+            postInvalidateOnAnimation()
+        }
+        drawRaised(canvas, popupBounds, 13 * density)
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = 21f * density
-        textPaint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        textPaint.isFakeBoldText = false
+        textPaint.textSize = 22f * density
+        textPaint.typeface = textFace
         for (i in popupCells.indices) {
             val cell = popupCells[i]
-            if (i == alternateSelected) {
-                paint.color = palette.accent
-                canvas.drawRoundRect(cell, 8f * density, 8f * density, paint)
-            }
+            if (i == alternateSelected) drawCard(canvas, cell, 9 * density, palette.accent, edge = false)
             textPaint.color = if (i == alternateSelected) palette.onAccent else palette.text
             val label = options.getOrElse(i) { "" }
-            canvas.drawText(
-                label,
-                cell.centerX(),
-                cell.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f,
-                textPaint,
-            )
+            textPaint.textSize = (if (label.length > 2) 13f else 22f) * density
+            canvas.drawText(label, cell.centerX(), middle(cell.centerY()), textPaint)
         }
+        canvas.restoreToCount(saved)
     }
 
+    /** While the space bar steers the cursor the letters step back and the bar says what it is doing. */
     private fun drawCursorHint(canvas: Canvas) {
-        val spaceRect = keyRects.firstOrNull { it.first.action == KeyAction.SPACE }?.second ?: return
+        val face = faces.firstOrNull { isDown(it.key) && it.key.action == KeyAction.SPACE }
+            ?: faces.firstOrNull { it.key.action == KeyAction.SPACE } ?: return
         val density = resources.displayMetrics.density
-        val label = "←  slide to move cursor  →"
-        textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = 11f * density
-        textPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        textPaint.isFakeBoldText = false
-        val widthPx = textPaint.measureText(label) + 28f * density
-        val heightPx = 30f * density
-        val left = (spaceRect.centerX() - widthPx / 2f).coerceIn(8f * density, max(8f * density, width - widthPx - 8f * density))
-        var top = spaceRect.top - heightPx - 8f * density
-        if (top < 2f * density) top = spaceRect.bottom + 6f * density
-        val rect = RectF(left, top, left + widthPx, top + heightPx)
         paint.style = Paint.Style.FILL
         paint.color = palette.accent
-        canvas.drawRoundRect(rect, heightPx / 2f, heightPx / 2f, paint)
+        canvas.drawPath(face.shape, paint)
+        val label = if (face.rect.width() > 130 * density) "←  move cursor  →" else "←  →"
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.textSize = 14 * density
+        textPaint.typeface = mediumFace
         textPaint.color = palette.onAccent
-        canvas.drawText(label, rect.centerX(), rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f, textPaint)
+        canvas.drawText(label, face.rect.centerX(), middle(face.rect.centerY()), textPaint)
     }
 
     private fun resetGlide() {
+        if (gliding) trailLeftAt = SystemClock.uptimeMillis()
         glideStart = null
         trace.clear()
         gliding = false
@@ -1470,7 +1548,7 @@ class KeyboardView @JvmOverloads constructor(
         if (ranked.size > 1 && undoAvailable && !privateField && showAlternatives) {
             setSuggestions(ranked.drop(1))
             swipeChoices = true
-            geometryDirty = true
+            stripChanged()
         }
     }
 
@@ -1533,7 +1611,7 @@ class KeyboardView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (!isEnabled) return false
-        if (geometryDirty) layoutGeometry(width, height)
+        settleLayout()
         val x = event.x
         val y = event.y
         search?.let { return searchTouch(it, event) }
@@ -1661,21 +1739,20 @@ class KeyboardView @JvmOverloads constructor(
                 when {
                     topTarget != null -> {
                         pressedTopBar = topTarget
+                        invalidate()
                         tapFeedback()
                     }
-                    suggestionRects.indexOfFirst {
-                        RectF(it).apply { inset(-4f * resources.displayMetrics.density, -4f * resources.displayMetrics.density) }.contains(x, y)
-                    } >= 0 -> {
-                        val index = suggestionRects.indexOfFirst {
-                            RectF(it).apply { inset(-4f * resources.displayMetrics.density, -4f * resources.displayMetrics.density) }.contains(x, y)
-                        }
+                    suggestionAt(x, y) >= 0 -> {
+                        val index = suggestionAt(x, y)
                         pressedTopBar = "suggestion"
                         pressedSuggestionText = suggestions.getOrNull(index)
                         pressedSuggestionRect = suggestionRects.getOrNull(index)
+                        invalidate()
                         tapFeedback()
                     }
                     undoAvailable && undoRect.contains(x, y) && suggestionRect.contains(x, y) -> {
                         pressedTopBar = "undo"
+                        invalidate()
                         tapFeedback()
                     }
                     else -> {
@@ -1688,6 +1765,7 @@ class KeyboardView @JvmOverloads constructor(
                                 trace.add(Glide.Point(x, y))
                             }
                             pressStartedOnBackspace = hit.first.action == KeyAction.BACKSPACE
+                            invalidate()
                             tapFeedback()
                             if (hit.first.action == KeyAction.BACKSPACE) {
                                 handler.postDelayed({
@@ -1746,22 +1824,17 @@ class KeyboardView @JvmOverloads constructor(
                         cancelPendingLongPress()
                     }
                 }
-                val ids = ArrayList<Int>()
-                if (pressedPointerId >= 0) ids.add(pressedPointerId)
-                ids.addAll(secondaryPresses.keys)
-                for (id in ids) {
-                    val index = event.findPointerIndex(id)
-                    if (index < 0) continue
-                    val hit = hitTest(event.getX(index), event.getY(index))
-                    if (id == pressedPointerId) {
-                        if (hit != null && pressedKey?.stableId != hit.first.stableId) {
-                            if (pressedKey?.action == KeyAction.BACKSPACE) handler.removeCallbacksAndMessages(null)
-                            pressedKey = hit.first
-                            pressedRect = hit.second
-                            invalidate()
-                        }
-                    } else if (hit != null) {
-                        secondaryPresses[id] = hit
+                for (index in 0 until event.pointerCount) {
+                    val id = event.getPointerId(index)
+                    val main = id == pressedPointerId
+                    if (!main && id !in secondaryPresses) continue
+                    val hit = hitTest(event.getX(index), event.getY(index)) ?: continue
+                    if (!main) secondaryPresses[id] = hit
+                    else if (pressedKey?.stableId != hit.first.stableId) {
+                        if (pressedKey?.action == KeyAction.BACKSPACE) handler.removeCallbacksAndMessages(null)
+                        pressedKey = hit.first
+                        pressedRect = hit.second
+                        invalidate()
                     }
                 }
                 return true
@@ -1797,6 +1870,7 @@ class KeyboardView @JvmOverloads constructor(
         invalidate()
         val hit = hitTest(x, y) ?: return
         if (down.first == hit.first) learnLanding(hit.first, hit.second, x, y)
+        markReleased(hit.first)
         recordTouch(hit.first, x, y)
         performKey(hit.first)
     }
@@ -1815,6 +1889,7 @@ class KeyboardView @JvmOverloads constructor(
         val top = pressedTopBar
         pressedTopBar = null
         if (top != null) {
+            invalidate()
             when {
                 top == "emojiSearch" -> if (y < dimens.topBar*resources.displayMetrics.density) openSearch(false)
                 top == "cancel" -> if (cancelRect.contains(x, y)) listener?.onCancelDictation()
@@ -1865,10 +1940,7 @@ class KeyboardView @JvmOverloads constructor(
             if (rect != null && downKey == releaseKey && abs(lastDownX - x) < rect.width() * .2f &&
                 abs(lastDownY - y) < rect.height() * .2f) learnLanding(releaseKey, rect, lastDownX, lastDownY)
             recordTouch(releaseKey, x, y)
-            if (!privateField && releaseKey.isLetterKey() && android.animation.ValueAnimator.areAnimatorsEnabled()) {
-                lifted = releaseKey
-                liftedAt = SystemClock.uptimeMillis()
-            }
+            markReleased(releaseKey)
             performClick()
             performKey(releaseKey)
         }
@@ -1972,7 +2044,7 @@ class KeyboardView @JvmOverloads constructor(
                 listener?.onText(text)
                 if (shift == ShiftState.ON) {
                     shift = ShiftState.OFF
-                    invalidate()
+                    keysChanged()
                 }
             }
             KeyAction.SHIFT -> {
@@ -1985,7 +2057,7 @@ class KeyboardView @JvmOverloads constructor(
                     else -> ShiftState.ON
                 }
                 lastShiftTapTime = now
-                invalidate()
+                keysChanged()
             }
             KeyAction.BACKSPACE -> listener?.onBackspace()
             KeyAction.ENTER -> listener?.onEnter()
@@ -2098,6 +2170,8 @@ class KeyboardView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         handler.removeCallbacksAndMessages(null)
         finishTyping()
+        forgetPresses()
+        if (Build.VERSION.SDK_INT >= 29) layer?.forget()
         super.onDetachedFromWindow()
     }
 }

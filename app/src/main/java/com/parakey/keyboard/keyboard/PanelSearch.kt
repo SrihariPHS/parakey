@@ -20,16 +20,18 @@ internal class PanelSearch(val clips: Boolean) {
 
     fun result(index: Int) = results.getOrNull(index)
 
-    fun draw(canvas: Canvas, palette: KeyboardPalette, width: Int, height: Float, density: Float) {
+    fun draw(canvas: Canvas, palette: KeyboardPalette, width: Int, height: Float, density: Float,
+        face: android.graphics.Typeface) {
         val cell = width / 5f
         paint.textAlign = Paint.Align.CENTER
+        paint.typeface = face
         for (i in 0..4) {
             val label = when (i) {
                 0 -> query.ifEmpty { if (clips) "Clips" else "Emoji" }
                 4 -> "Close"
                 else -> result(i-1) ?: if (i == 2 && results.isEmpty()) "No match" else ""
             }
-            paint.textSize = (if (i == 0 || i == 4 || clips || results.isEmpty()) 13f else 23f)*density
+            paint.textSize = (if (i == 0 || i == 4 || clips || results.isEmpty()) 14f else 23f)*density
             paint.color = if (i == 0 || i == 4) palette.accent else palette.text
             val truncate = if (i == 0) TextUtils.TruncateAt.START else TextUtils.TruncateAt.END
             val text = TextUtils.ellipsize(label.replace('\n', ' '), paint, cell-6*density, truncate)
