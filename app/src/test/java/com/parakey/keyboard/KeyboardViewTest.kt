@@ -483,4 +483,71 @@ class KeyboardViewTest {
         File("build/keyboard").mkdirs()
         File("build/keyboard/floating.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG,100,it) }
     }
+
+    private fun picture(of: KeyboardView): Bitmap {
+        of.measure(MeasureSpec.makeMeasureSpec(390, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        of.layout(0, 0, 390, of.measuredHeight)
+        return Bitmap.createBitmap(390, of.height, Bitmap.Config.ARGB_8888).also { of.draw(Canvas(it)) }
+    }
+
+    @Test fun savedDrawingNeverGoesStale() {
+        val prefs = SettingsStore(view.context)
+        prefs.theme = "light"
+        val changes = listOf<Pair<String, (KeyboardView) -> Unit>>(
+            "shift" to { it.setShiftState(ShiftState.CAPS) },
+            "suggestions" to { it.setSuggestions(listOf("one", "two", "three")) },
+            "mic" to { it.setMicEnabled(false, "Voice off") },
+            "theme" to { it.applyStyle(prefs, false) },
+            "numbers" to { it.setNumberRow(false) },
+        )
+        val lived = KeyboardView(view.context)
+        picture(lived)
+        for (n in 1..changes.size) {
+            changes[n - 1].second(lived)
+            val fresh = KeyboardView(view.context)
+            for (change in changes.take(n)) change.second(fresh)
+            assertTrue("after ${changes[n - 1].first}", picture(lived).sameAs(picture(fresh)))
+        }
+    }
+
+    @Test fun swipingLeavesNoKeyLookingHeld() {
+        view.glideEnabled = true
+        val resting = picture(view)
+        val from = view.keyRectFor("w")!!
+        val to = view.keyRectFor("o")!!
+        fun send(action: Int, x: Float) = MotionEvent.obtain(0, 20, action, x, from.centerY(), 0).let { view.onTouchEvent(it); it.recycle() }
+        send(MotionEvent.ACTION_DOWN, from.centerX())
+        assertFalse(resting.sameAs(picture(view)))
+        var x = from.centerX()
+        while (x < to.centerX()) { x += 8f; send(MotionEvent.ACTION_MOVE, x) }
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(400))
+        val during = picture(view)
+        for (letter in "wertyuio") {
+            val r = view.keyRectFor(letter.toString())!!
+            val px = (r.left + 6).toInt()
+            val py = (r.bottom - 6).toInt()
+            assertEquals(letter.toString(), resting.getPixel(px, py), during.getPixel(px, py))
+        }
+        send(MotionEvent.ACTION_CANCEL, x)
+    }
+
+    @Test fun keysStayClearOfASidewaysCutout() {
+        val host = KeyboardHost(view.context)
+        host.configure(false, host.keys.palette.background, host.keys.palette.hint)
+        host.setSideInsets(48, 0)
+        host.measure(MeasureSpec.makeMeasureSpec(780, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        host.layout(0, 0, 780, host.measuredHeight)
+        assertEquals(780, host.width)
+        assertEquals(48, host.getChildAt(0).left)
+        assertEquals(780, host.getChildAt(0).right)
+        val bitmap = Bitmap.createBitmap(780, host.height, Bitmap.Config.ARGB_8888).also { host.draw(Canvas(it)) }
+        assertEquals(host.keys.palette.background, bitmap.getPixel(10, host.height / 2))
+    }
+
+    @Test fun shownLoudnessRisesSmoothlyAndStaysInRange() {
+        val levels = listOf(0f, .01f, .05f, .2f, .6f, 1f).map { com.parakey.keyboard.voice.shownLevel(it) }
+        assertEquals(.02f, levels.first(), 0f)
+        assertEquals(levels.sorted(), levels)
+        assertTrue(levels.all { it in 0f..1f } && levels[3] in .5f..(.9f))
+    }
 }

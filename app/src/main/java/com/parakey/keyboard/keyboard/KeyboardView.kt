@@ -817,6 +817,7 @@ class KeyboardView @JvmOverloads constructor(
     }
 
     private fun isDown(key: Key): Boolean {
+        if (gliding) return false // The trail shows where the finger is.
         if (pressedKey == key) return true
         if (secondaryPresses.isEmpty()) return false
         return secondaryPresses.values.any { it.first == key }
@@ -1803,6 +1804,7 @@ class KeyboardView @JvmOverloads constructor(
                     val point = Glide.Point(x, y)
                     if (trace.size < 256 && point.distance(trace.last()) >= keyAreaWidth / 100f) trace.add(point)
                     if (gliding || hypot(travelX, travelY) > keyAreaWidth * .15f) {
+                        if (!gliding) pressedKey?.let(::markReleased)
                         gliding = true
                         cancelPendingLongPress()
                         invalidate()

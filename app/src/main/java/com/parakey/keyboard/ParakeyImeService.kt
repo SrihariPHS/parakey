@@ -223,7 +223,17 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
                 insets.systemWindowInsetBottom
             }
             keyboardView.setBottomInset(bottom)
+            if (Build.VERSION.SDK_INT >= 30) {
+                val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+                host.setSideInsets(cutout.left, cutout.right)
+            }
             insets
+        }
+        if (Build.VERSION.SDK_INT >= 30) window?.window?.let {
+            // Colour the strip beside a sideways camera cutout instead of leaving a gap there.
+            it.attributes = it.attributes.apply {
+                layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
         return host
     }
@@ -1129,7 +1139,9 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         if (Build.VERSION.SDK_INT >= 30) {
             // The system draws its own hide and switch buttons under the keys. Tell it what they sit on.
             val light = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            val bright = android.graphics.Color.luminance(keyboardView.palette.background) > .5f && settings.layoutMode != 2
+            // Under a floating keyboard that is the app itself, so follow the phone's own light or dark look.
+            val bright = if (settings.layoutMode == 2) (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) !=
+                Configuration.UI_MODE_NIGHT_YES else android.graphics.Color.luminance(keyboardView.palette.background) > .5f
             window?.window?.insetsController?.setSystemBarsAppearance(if (bright) light else 0, light)
         }
         host.configure(settings.layoutMode == 2 && !passwordField && !numericField,
