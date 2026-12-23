@@ -1,11 +1,34 @@
-# Parakey
+# Parakey 2.0
 
 **A real Android keyboard with private, on-device voice typing.**
 
 Parakey puts the NVIDIA **Parakeet TDT-CTC 110M** speech model inside a
-Gboard-style keyboard. Tap the mint mic, speak, and the words land in whatever
+Gboard-style keyboard. Tap the mic, speak, then tap the square to insert text in whatever
 app you are typing in. Audio stays on the phone. No account, no cloud, no
 keylogging, no overlays.
+
+## Using the new features
+
+- Open **Layout** to switch between docked, split and floating. Split separates
+  the two halves at 520 dp or wider. Drag the floating handle to move the panel.
+  Password and number fields return it to the bottom.
+- Open **Typing** to add Spanish, French, German or Brazilian Portuguese
+  alongside English. Each dictionary protects familiar spellings and suggests
+  accented words. Swipe, phrase prediction and speech are English.
+- **Adapt to apps** is optional. Chat apps such as WhatsApp get conservative
+  corrections and emoji suggestions. Gmail and Outlook format dictated text.
+  Keep, Obsidian and Samsung Notes continue bullet lists. Termux, Acode and
+  QuickEdit use literal typing with indentation. The IME uses the package name
+  supplied by the editor and never requests a list of installed apps.
+- On the emoji page tap **Search emoji**. In clipboard history tap **Search**.
+  Search terms stay in the keyboard until you select a result or close search.
+- Tap an alternative after swiping or a phrase suggestion to fix adjacent
+  typos. A multiword edit can be undone immediately. The English predictor
+  updates in the background and uses only phrase tables during battery saver.
+- Enable **Stop after silence** for hands-free stopping after speech. The
+  detector measures sound levels, so noise can keep it listening. Tap stop
+  at any time. Optional cleanup handles short repetitions and common English
+  verb errors. Review dictated text before sending.
 
 ![Parakey keyboard](docs/keyboard.png)
 
@@ -21,42 +44,71 @@ keylogging, no overlays.
 | --- | --- | --- |
 | ![Number row](docs/number-strip.png) | ![Number pad](docs/number-pad.png) | ![Updates card](docs/updates-card.png) |
 
+The images above show the earlier release.
+
 ## What works
 
 - A system-wide Android IME: letters, shift/caps, symbols, emoji, backspace,
   enter and a mic key in a familiar Gboard-style layout.
 - **No dead gaps:** taps in the gaps between keys snap to the nearest key, with
   extra touch slop so a small finger drift does not cancel a press.
-- **Clipboard built in:** a clipboard button opens your current clip and
-  recent clips. Tap any clip to paste it, like Gboard — there is no separate
-  Paste button. Copy, select-all and clear are still there.
+- **Clipboard** shows the current Android clip and a scrollable grid of recently
+  pasted clips. Tap a card to paste or the keyboard icon to return to typing.
+  History expires after an hour and is pruned on access. Sensitive clips are
+  hidden and excluded from history. Turn off Recent clips to clear recent history.
+- **Adaptive touch** adjusts shared letter boundaries using likely next letters
+  and horizontal and vertical offsets for each key. Remember key positions
+  saves aggregate offsets locally by orientation, size, alignment and overlapping
+  thumb use. Switch it off for temporary calibration. Only the current word’s
+  alternative spellings are kept in memory for tap-based suggestions. Glide typing
+  combines swipe shape, word frequency, context and personal vocabulary.
+- **Layout** adjusts row height (80–125%) and width (75–100%). Narrow layouts
+  can sit on either side or in the centre. Small windows limit shrinking.
+- **Offline suggestions** combine a small 8-bit neural network using up to four
+  preceding English words with phrase frequencies and the spelling dictionary. Common
+  real-word mix-ups appear as choices. Undo the same correction twice to keep
+  the original for the lifetime of the keyboard service.
+- **Learn words and phrases** is off by default. Enabling it saves up to 512
+  local counts for words, phrases of up to three words and undone corrections. Passwords,
+  number fields and editors requesting no personalised learning are excluded.
+  Turning learning off pauses use of those counts. Reset learning clears
+  them and saved tap offsets while preserving the personal dictionary.
 - **Typing feel:** a 43k-word offline dictionary, word suggestions and
   next-word predictions, high-confidence autocorrect (including contractions
   such as `mightve → might've` and `liek → like`), a conservative two-edit pass
-  for longer words, text shortcuts (`btw`, `idk`, `omw`), smart quotes,
-  double-space period,
-  nearest-key tiled hitboxes, and two-thumb key presses.
+  for longer words, optional text shortcuts (`btw`, `idk`, `omw`), smart quotes,
+  double-space period, nearest-key tiled hitboxes and two-thumb key presses.
+  Gentle focuses on common fixes. Balanced also repairs missing spaces and
+  common spelling errors. Strong considers more alternatives. Key feedback
+  controls previews, vibration strength and duration, long presses and cursor
+  travel. Holding backspace gradually speeds up deletion.
 - Parakeet TDT-CTC 110M English, int8, running locally through sherpa-onnx and
   ONNX Runtime. Output is cased and punctuated.
 - Dictation inserts at the cursor, adds at most one leading space, and offers an
-  undo chip.
+  undo chip. Dictation settings can remove hesitations, interpret spoken
+  punctuation and format sentences and paragraphs. With Voice commands enabled,
+  say just “delete last word”, “new line” or “new paragraph” and tap stop.
+  The personal dictionary can map a misheard phrase to the spelling you want.
+  These changes are applied after recognition, without retraining Parakeet.
 - Password fields disable the microphone automatically.
 - **Appearance:** System, Light, Dark and true-black AMOLED modes with five
   accent palettes (mint, blue, violet, sunset, rose). Light accents are tuned
   for WCAG contrast; the keyboard and setup screen share the same palette.
-- **Optional number row:** one toggle adds 1–0 above the letters, using the
+- **Number row** shows 1–0 above the letters by default. It uses the
   same raised key style and 20% shorter than a letter row. It leaves the
   symbols and emoji pages unchanged. Off by default.
-- **Number-only pad:** PIN, phone and quantity fields get a large 3×4 keypad
+- **Number-only pad:** PINs get a 3×4 keypad. Phone and quantity fields get dedicated layouts
   with backspace and enter, no letters and no word suggestions. Voice typing is
   disabled there.
 - **Long-press gestures:** hold a letter for accents (é, ñ, ü …), hold
-  punctuation for alternatives, or hold space and slide to move the cursor.
+  punctuation for alternatives, or slide across space to move the cursor.
   Swipe left on backspace to delete a whole word. Recently used emoji move to
   the front of the emoji page.
 - **Sound and haptics:** independent key-click and vibration toggles, both on
   by default and skipped when you turn them off.
-- Key previews and a live voice panel with an amplitude meter.
+- Dictation stays in the toolbar with a level meter, cancel and stop. The
+  keys remain usable. Optional spoken punctuation includes new lines and paragraphs.
+- Compact height and rounded or square keys are available under Typing assistance.
 - **Built-in updates:** an Updates card checks the project's GitHub releases
   once a day over HTTPS, shows the release notes, downloads the APK, verifies
   its SHA-256, and hands it to Android's installer. Auto-download is optional;
@@ -82,7 +134,7 @@ and OEM caveats.
    ./gradlew :app:assembleDebug
    adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
-2. Open **Parakey** and tap **Enable keyboard**.
+2. Open **Parakey**, expand **Enable Parakey**, then tap **Enable keyboard**.
 3. Tap **Choose keyboard** and pick **Parakey Keyboard**.
 4. Tap **Download model**. The 126 MB Parakeet model is fetched from Hugging
    Face and checksum-verified. For development, `scripts/push-model.sh` pushes a
@@ -150,7 +202,7 @@ app/src/main/java/com/parakey/keyboard/
   keyboard/KeyboardTheme.kt  4 theme modes, 5 accents, contrast-safe palettes
   TryActivity.kt             test pad / contact form / password field
   ParakeyImeService.kt       InputMethodService, dictation state, undo
-  keyboard/KeyboardView.kt   custom-drawn Gboard-style keyboard + voice panel
+  keyboard/KeyboardView.kt   custom-drawn keyboard and inline dictation controls
   keyboard/KeyboardLayout.kt key pages and weights
   voice/ParakeetEngine.kt    sherpa-onnx OfflineRecognizer (nemo_ctc)
   voice/AudioRecorder.kt     16 kHz PCM capture with level metering

@@ -21,8 +21,8 @@ android {
         applicationId = "com.parakey.keyboard"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.1.3"
+        versionCode = 10
+        versionName = "2.0.1"
 
         buildConfigField("String", "MODEL_URL", "\"$modelUrl\"")
         buildConfigField("String", "TOKENS_URL", "\"$tokensUrl\"")
@@ -90,6 +90,7 @@ android {
     }
 
     testOptions {
+        unitTests.isIncludeAndroidResources = true
         unitTests.isReturnDefaultValues = true
     }
 }
@@ -97,4 +98,5 @@ android {
 dependencies {
     implementation(files("libs/sherpa-onnx-2.0.1.aar"))
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -25,15 +24,16 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.parakey.keyboard.keyboard.KeyboardView
 import com.parakey.keyboard.keyboard.KeyboardTheme
 import com.parakey.keyboard.ui.colorWithAlpha
 import com.parakey.keyboard.ui.dp
 import com.parakey.keyboard.ui.roundedDrawable
 import com.parakey.keyboard.ui.setRoundedBackground
-import com.parakey.keyboard.ui.styleButton
 import com.parakey.keyboard.update.UpdateChecker
 import com.parakey.keyboard.update.UpdateDownloader
 import com.parakey.keyboard.update.UpdateFileProvider
@@ -55,8 +55,6 @@ class MainActivity : android.app.Activity() {
         val onAccent: Int,
         val danger: Int,
         val warning: Int,
-        val headerStart: Int,
-        val headerEnd: Int,
     )
 
     private data class StepRefs(
@@ -81,6 +79,11 @@ class MainActivity : android.app.Activity() {
     private var night = false
     private var downloading = false
 
+    private lateinit var setupDetails: LinearLayout
+    private lateinit var setupTitle: TextView
+    private lateinit var setupSummary: TextView
+    private lateinit var preview: KeyboardView
+    private var setupExpanded = false
     private lateinit var stepEnable: StepRefs
     private lateinit var stepModel: StepRefs
     private lateinit var stepMic: StepRefs
@@ -89,7 +92,7 @@ class MainActivity : android.app.Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         settings = SettingsStore(this)
-        intent?.getStringExtra("theme")?.let { settings.theme = it }
+        if (savedInstanceState == null) intent?.getStringExtra("theme")?.let { settings.theme = it }
         night = when (settings.theme) {
             "dark", "amoled" -> true
             "light" -> false
@@ -101,12 +104,18 @@ class MainActivity : android.app.Activity() {
         colors = appColors(night, settings.accent)
         repository = ModelRepository(this)
         downloader = ModelDownloader(this)
+        setupExpanded = savedInstanceState?.getBoolean("setupExpanded") == true
         buildUi()
         configureWindow()
         refreshSetup()
         if (!settings.hasCompletedOnboarding) {
             settings.hasCompletedOnboarding = true
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("setupExpanded", setupExpanded)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -161,8 +170,8 @@ class MainActivity : android.app.Activity() {
         val amoled = dark && settings.theme == "amoled"
         return if (dark) {
             AppColors(
-                background = if (amoled) Color.BLACK else Color.rgb(15, 23, 42),
-                card = if (amoled) Color.rgb(10, 10, 10) else Color.rgb(30, 41, 59),
+                background = if (amoled) Color.BLACK else Color.rgb(22, 24, 30),
+                card = if (amoled) Color.rgb(10, 10, 10) else Color.rgb(34, 37, 45),
                 text = Color.rgb(241, 245, 249),
                 muted = Color.rgb(148, 163, 184),
                 border = if (amoled) Color.rgb(40, 40, 40) else Color.rgb(51, 65, 85),
@@ -170,22 +179,18 @@ class MainActivity : android.app.Activity() {
                 onAccent = accent.onColor,
                 danger = Color.rgb(251, 113, 133),
                 warning = Color.rgb(251, 191, 36),
-                headerStart = if (amoled) Color.BLACK else Color.rgb(8, 16, 30),
-                headerEnd = accent.pressed,
             )
         } else {
             AppColors(
-                background = Color.rgb(246, 248, 251),
+                background = Color.rgb(242, 244, 247),
                 card = Color.WHITE,
-                text = Color.rgb(15, 23, 42),
-                muted = Color.rgb(100, 116, 139),
+                text = Color.rgb(22, 24, 30),
+                muted = Color.rgb(83, 96, 112),
                 border = Color.rgb(226, 232, 240),
                 accent = accent.color,
                 onAccent = accent.onColor,
                 danger = Color.rgb(225, 29, 72),
                 warning = Color.rgb(146, 64, 14),
-                headerStart = Color.rgb(11, 18, 32),
-                headerEnd = accent.pressed,
             )
         }
     }
@@ -194,10 +199,13 @@ class MainActivity : android.app.Activity() {
         val root = FrameLayout(this)
         root.setBackgroundColor(colors.background)
         val scroll = ScrollView(this)
+        scroll.id = R.id.settings_scroll
         scroll.isFillViewport = true
+        scroll.isVerticalScrollBarEnabled = false
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(28))
+            val inset = maxOf(dp(16), (resources.displayMetrics.widthPixels - dp(520))/2)
+            setPadding(inset, dp(10), inset, dp(28))
         }
         scroll.addView(content, LinearLayout.LayoutParams(-1, -2))
         root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
@@ -215,12 +223,18 @@ class MainActivity : android.app.Activity() {
         }
 
         content.addView(buildHeader())
-        content.addView(sectionLabel("SET UP"))
+        setupDetails = LinearLayout(this).apply {
+            id = R.id.setup_details
+            orientation = LinearLayout.VERTICAL
+            visibility = if (setupExpanded) View.VISIBLE else View.GONE
+        }
+        content.addView(setupRow())
+        content.addView(setupDetails)
         stepEnable = addStepCard(
-            content,
+            setupDetails,
             number = 1,
             title = "Enable the keyboard",
-            description = "Parakey is a real Android keyboard. Turn it on, then pick it as your keyboard.",
+            description = "Enable Parakey in Android, then select it in the keyboard picker.",
             primaryText = "Enable keyboard",
             primaryAction = { openKeyboardSettings() },
             secondaryText = "Choose keyboard",
@@ -228,10 +242,10 @@ class MainActivity : android.app.Activity() {
         )
         val modelExtra = buildModelExtra()
         stepModel = addStepCard(
-            content,
+            setupDetails,
             number = 2,
             title = "Add the speech model",
-            description = "Parakeet TDT-CTC 110M runs offline on this phone. One download, no audio leaves the device.",
+            description = "Download Parakeet once to dictate offline.",
             primaryText = "Download model",
             primaryAction = { onModelAction() },
             secondaryText = "Re-download",
@@ -239,107 +253,76 @@ class MainActivity : android.app.Activity() {
             extra = modelExtra.first,
         )
         stepMic = addStepCard(
-            content,
+            setupDetails,
             number = 3,
             title = "Allow the microphone",
-            description = "Only the mic key uses the microphone. Voice typing turns itself off in password fields.",
+            description = "Used only when you dictate. Disabled in password fields.",
             primaryText = "Allow microphone",
             primaryAction = { onMicrophoneAction() },
         )
 
-        content.addView(sectionLabel("TRY IT"))
-        content.addView(buildTryCard())
-        content.addView(sectionLabel("TYPING"))
-        content.addView(buildTypingCard())
-        content.addView(sectionLabel("APPEARANCE"))
+        content.addView(sectionLabel("Appearance"))
         content.addView(buildThemeCard())
-        content.addView(sectionLabel("UPDATES"))
+        addPreferences(content)
+        content.addView(sectionLabel("Try the keyboard"))
+        content.addView(buildTryCard())
+        content.addView(sectionLabel("Updates"))
         content.addView(buildUpdateCard())
         content.addView(buildFooter())
     }
 
-    private fun buildHeader(): View {
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(18), dp(18), dp(16))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(colors.headerStart, colors.headerEnd),
-            ).apply { cornerRadius = dp(24).toFloat() }
-        }
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val iconWrap = FrameLayout(this).apply {
-            setRoundedBackground(colorWithAlpha(Color.WHITE, 22), 16f)
-        }
-        val icon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_launcher_foreground)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        iconWrap.addView(icon, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
-        top.addView(iconWrap, LinearLayout.LayoutParams(dp(58), dp(58)))
-        val titles = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, 0)
-        }
-        titles.addView(appText("Parakey", 28f, Color.WHITE, bold = true))
-        titles.addView(appText("Type. Talk. Done.", 13f, Color.rgb(196, 220, 216)))
-        top.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(top)
+    private fun openTestPad() = startActivity(Intent(this, TryActivity::class.java))
 
-        val badges = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(14), 0, 0)
-        }
-        badges.addView(badge("100% ON-DEVICE", Color.rgb(167, 243, 208), Color.rgb(6, 78, 59)))
-        badges.addView(View(this), LinearLayout.LayoutParams(dp(8), 1))
-        badges.addView(badge("PARAKEET 110M", Color.WHITE, Color.rgb(15, 118, 110)))
-        header.addView(badges)
-
-        val miniRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(16), 0, 0)
-        }
-        for (letter in listOf("Q", "W", "E", "R")) {
-            val key = appText(letter, 12f, Color.WHITE, bold = true)
-            key.gravity = Gravity.CENTER
-            key.setRoundedBackground(colorWithAlpha(Color.WHITE, 20), 8f)
-            miniRow.addView(key, LinearLayout.LayoutParams(0, dp(32), 1f).apply {
-                marginEnd = dp(4)
-            })
-        }
-        val micWrap = FrameLayout(this).apply {
-            setRoundedBackground(colors.accent, 9f)
-        }
-        val mic = ImageView(this).apply {
-            setImageResource(R.drawable.ic_mic)
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-        }
-        micWrap.addView(mic, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
-        miniRow.addView(micWrap, LinearLayout.LayoutParams(dp(38), dp(32)).apply { marginStart = dp(2) })
-        header.addView(miniRow)
-
-        return header.apply {
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
-        }
+    private fun buildHeader() = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(4), dp(6), 0, dp(15))
+        addView(appText("Parakey", 30f, colors.text, true).apply {
+            letterSpacing = -.035f
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(appText("Test pad", 14f, colors.accent, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(18), 0, dp(18), 0)
+            setRoundedBackground(colorWithAlpha(colors.accent, 22), 24f, colorWithAlpha(colors.accent, 28))
+            setOnClickListener { openTestPad() }
+        }, LinearLayout.LayoutParams(-2, dp(48)))
     }
 
-    private fun badge(text: String, textColor: Int, bg: Int): TextView {
-        return appText(text, 9.5f, textColor, bold = true).apply {
-            letterSpacing = 0.08f
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            setRoundedBackground(bg, 50f)
+    private fun setupRow() = LinearLayout(this).apply {
+        id = R.id.setup_row
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(15), dp(18), dp(15))
+        setRoundedBackground(colors.card, 20f, colorWithAlpha(colors.accent, 24))
+        addView(ImageView(context).apply {
+            setImageResource(R.drawable.ic_keyboard)
+            setColorFilter(colors.accent)
+        }, LinearLayout.LayoutParams(dp(26), dp(26)))
+        val labels = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setupTitle = appText("", 16f, colors.text, true)
+            setupSummary = appText("", 13f, colors.muted).apply { setPadding(0, dp(4), 0, 0) }
+            addView(setupTitle)
+            addView(setupSummary)
         }
+        addView(labels, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(14) })
+        val arrow = appText("›", 25f, colors.muted).apply { rotation = if (setupExpanded) 270f else 90f }
+        arrow.gravity = Gravity.CENTER
+        addView(arrow, LinearLayout.LayoutParams(dp(26), dp(32)))
+        setOnClickListener {
+            setupExpanded = !setupExpanded
+            arrow.rotation = if (setupExpanded) 270f else 90f
+            setupDetails.visibility = if (setupExpanded) View.VISIBLE else View.GONE
+        }
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
     }
 
-    private fun sectionLabel(text: String): TextView {
-        return appText(text, 10.5f, colors.muted, bold = true).apply {
-            letterSpacing = 0.14f
-            setPadding(dp(4), dp(18), dp(4), dp(8))
-        }
+    private fun sectionLabel(text: String) = appText(text, 17f, colors.text, true).apply {
+        setPadding(dp(5), dp(20), dp(5), dp(10))
+    }
+
+    private fun group() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(5), dp(16), dp(5))
+        setRoundedBackground(colors.card, 20f)
     }
 
     private fun addStepCard(
@@ -356,8 +339,7 @@ class MainActivity : android.app.Activity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(15), dp(16), dp(14))
-            background = roundedDrawable(this@MainActivity, colors.card, 18f, colors.border, 1f)
-            elevation = dp(1).toFloat()
+            background = roundedDrawable(this@MainActivity, colors.card, 20f)
         }
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -444,20 +426,9 @@ class MainActivity : android.app.Activity() {
     }
 
     private fun buildTryCard(): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(15), dp(16), dp(15))
-            background = roundedDrawable(this@MainActivity, colors.card, 18f, colors.border, 1f)
-        }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        row.addView(appText("Try the keyboard", 16f, colors.text, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(badge("LIVE", colors.onAccent, colors.accent))
-        card.addView(row)
+        val card = group()
         card.addView(appText(
-            "Tap the field, then tap the mint mic on the keyboard and speak.",
+            "Tap the mic, speak when you see Listening, then tap the square to insert. Tap × to cancel.",
             12.5f,
             colors.muted,
         ).apply { setPadding(0, dp(5), 0, dp(11)) })
@@ -474,22 +445,13 @@ class MainActivity : android.app.Activity() {
                 InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             setPadding(dp(13), dp(12), dp(13), dp(12))
-            setRoundedBackground(colors.background, 12f, strokeColor = colors.border, strokeWidthDp = 1f)
+            setRoundedBackground(colors.background, 12f)
         }
         card.addView(tryField, LinearLayout.LayoutParams(-1, -2))
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(12), 0, 0)
         }
-        val open = appText("Open test pad", 13f, colors.onAccent, bold = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            setRoundedBackground(colors.accent, 12f, rippleColor = colorWithAlpha(colors.onAccent, 35))
-            setOnClickListener {
-                startActivity(Intent(this@MainActivity, TryActivity::class.java))
-            }
-        }
-        buttons.addView(open, LinearLayout.LayoutParams(-2, -2))
         val clear = appText("Clear", 12f, colors.muted, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -504,106 +466,236 @@ class MainActivity : android.app.Activity() {
         }
     }
 
-    private fun buildTypingCard(): View {
-        val card = LinearLayout(this).apply {
+    private fun toggleRow(label: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit): View {
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+            setPadding(0, dp(11), 0, dp(11))
+            setRoundedBackground(Color.TRANSPARENT, 10f, colorWithAlpha(colors.accent, 25))
+        }
+        val labels = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(15), dp(16), dp(15))
-            background = roundedDrawable(this@MainActivity, colors.card, 18f, colors.border, 1f)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+            addView(appText(label, 16f, colors.text))
+            if (description.isNotEmpty()) addView(appText(description, 13f, colors.muted).apply {
+                setPadding(0, dp(4), 0, 0)
+                setLineSpacing(dp(2).toFloat(), 1f)
+            })
         }
-        card.addView(appText("Typing assistance", 16f, colors.text, bold = true))
-        card.addView(appText(
-            "Suggestions and autocorrect are dictionary-backed and run offline. Your words stay on this phone.",
-            12f,
-            colors.muted,
-        ).apply { setPadding(0, dp(4), 0, dp(10)) })
-
-        fun toggleRow(label: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit): View {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(6), 0, dp(6))
-            }
-            val textCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-            }
-            textCol.addView(appText(label, 13f, colors.text, bold = true))
-            textCol.addView(appText(description, 10.5f, colors.muted).apply { setPadding(0, dp(2), 0, 0) })
-            row.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
-            val switch = Switch(this).apply {
-                isChecked = checked
-                setOnCheckedChangeListener { _, value -> onChange(value) }
-            }
-            row.addView(switch, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(10) })
-            return row
+        row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        val control = Switch(this).apply {
+            isChecked = checked
+            contentDescription = label
+            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+            thumbTintList = android.content.res.ColorStateList(states, intArrayOf(colors.accent, colors.muted))
+            trackTintList = android.content.res.ColorStateList(states,
+                intArrayOf(colorWithAlpha(colors.accent, 90), colorWithAlpha(colors.muted, 50)))
+            setOnCheckedChangeListener { _, value -> onChange(value) }
         }
+        row.addView(control, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(14) })
+        row.setOnClickListener { control.toggle() }
+        return row
+    }
 
-        card.addView(toggleRow(
-            "Suggestions",
-            "Word, next-word and add-to-dictionary chips",
-            settings.suggestionsEnabled,
-        ) { settings.suggestionsEnabled = it })
-        card.addView(toggleRow(
-            "Autocorrect",
-            "Fix one-letter slips when you type a space or punctuation",
-            settings.autocorrectEnabled,
-        ) { settings.autocorrectEnabled = it })
-        card.addView(toggleRow(
-            "Auto-capitalize",
-            "Capitalize the first letter of a sentence",
-            settings.autoCapitalizeEnabled,
-        ) { settings.autoCapitalizeEnabled = it })
-        card.addView(toggleRow(
-            "Number row",
-            "A slim 1–0 strip above the letters",
-            settings.numberRowEnabled,
-        ) {
+    private fun choiceRow(labels: List<String>, selected: Int, change: (Int) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            setRoundedBackground(colors.background, 15f)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        fun select(index: Int) {
+            for (i in 0 until row.childCount) {
+                val button = row.getChildAt(i) as TextView
+                button.isSelected = i == index
+                button.setTextColor(if (button.isSelected) colors.text else colors.muted)
+                button.setRoundedBackground(if (button.isSelected) colors.card else Color.TRANSPARENT, 12f)
+            }
+        }
+        for ((index, label) in labels.withIndex()) {
+            val button = appText(label, 14f, colors.text, true).apply {
+                gravity = Gravity.CENTER
+                minimumHeight = dp(48)
+                setOnClickListener {
+                    select(index)
+                    change(index)
+                }
+            }
+            row.addView(button, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        select(selected)
+        return row
+    }
+
+    private fun sizeControl(label: String, initial: Int, min: Int, max: Int,
+        step: Int = 5, unit: String = "%", change: (Int) -> Unit): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        val title = LinearLayout(this)
+        val percent = java.text.NumberFormat.getPercentInstance()
+        fun display(n: Int) = if (unit == "%") percent.format(n / 100.0) else "$n $unit"
+        val value = appText(display(initial), 14f, colors.accent, true)
+        title.addView(appText(label, 16f, colors.text), LinearLayout.LayoutParams(0, -2, 1f))
+        title.addView(value)
+        box.addView(title)
+        box.addView(SeekBar(this).apply {
+            contentDescription = label
+            this.max = (max - min) / step
+            progress = (initial - min) / step
+            thumbTintList = android.content.res.ColorStateList.valueOf(colors.accent)
+            progressTintList = thumbTintList
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                    val next = min + step * progress
+                    value.text = display(next)
+                    change(next)
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = Unit
+            })
+        }, LinearLayout.LayoutParams(-1, dp(48)))
+        return box
+    }
+
+    private fun addPreferences(content: LinearLayout) {
+        fun section(title: String): LinearLayout {
+            content.addView(sectionLabel(title))
+            return group().also { content.addView(it) }
+        }
+        fun layoutChanged() {
+            refreshPreview()
+            ParakeyImeService.instance?.applyAppearance()
+        }
+        val layout = section("Layout")
+        val position = choiceRow(listOf("Left", "Centre", "Right"), settings.alignment + 1) {
+            settings.alignment = it - 1
+            layoutChanged()
+        }
+        val widthControl = sizeControl("Width", settings.widthPercent, 75, 100) {
+            settings.widthPercent = it
+            position.visibility = if (it == 100) View.GONE else View.VISIBLE
+            layoutChanged()
+        }
+        val modeNote = appText("", 13f, colors.muted).apply { setPadding(0, dp(6), 0, dp(8)) }
+        fun showMode() {
+            val docked = settings.layoutMode == 0
+            widthControl.visibility = if (docked) View.VISIBLE else View.GONE
+            position.visibility = if (docked && settings.widthPercent < 100) View.VISIBLE else View.GONE
+            modeNote.visibility = if (docked) View.GONE else View.VISIBLE
+            modeNote.text = if (settings.layoutMode == 1) "Splits on wide screens. Turn your phone sideways to try it."
+                else "Drag the top handle to move. Number pads and passwords stay docked."
+        }
+        layout.addView(choiceRow(listOf("Docked", "Split", "Floating"), settings.layoutMode) {
+            settings.layoutMode = it
+            showMode()
+            layoutChanged()
+        })
+        layout.addView(modeNote)
+        layout.addView(sizeControl("Height", settings.heightPercent, 80, 125) {
+            settings.heightPercent = it
+            layoutChanged()
+        })
+        layout.addView(widthControl)
+        layout.addView(position)
+        showMode()
+        layout.addView(toggleRow("Number row", "", settings.numberRowEnabled) {
             settings.numberRowEnabled = it
-            ParakeyImeService.instance?.applyAppearance()
+            layoutChanged()
         })
-        card.addView(toggleRow(
-            "Smart punctuation",
-            "Curly quotes when you type a double quote",
-            settings.smartPunctuation,
-        ) { settings.smartPunctuation = it })
-        card.addView(toggleRow(
-            "Number-only pad",
-            "Use a big 3×4 keypad for PIN and number fields",
-            settings.numericPadEnabled,
-        ) {
+        layout.addView(toggleRow("Number pad", "Open for numeric fields", settings.numericPadEnabled) {
             settings.numericPadEnabled = it
+            layoutChanged()
+        })
+        layout.addView(toggleRow("Compact keys", "", settings.compactKeys) {
+            settings.compactKeys = it
+            layoutChanged()
+        })
+        layout.addView(sizeControl("Key spacing", settings.spacing, 2, 8, 1, "dp") {
+            settings.spacing = it
+            layoutChanged()
+        })
+        val curve = sizeControl("Corner radius", settings.curve, 0, 22, 1, "dp") {
+            settings.curve = it
+            layoutChanged()
+        }
+        curve.visibility = if (settings.roundedKeys) View.VISIBLE else View.GONE
+        layout.addView(toggleRow("Rounded keys", "", settings.roundedKeys) {
+            settings.roundedKeys = it
+            curve.visibility = if (it) View.VISIBLE else View.GONE
+            layoutChanged()
+        })
+        layout.addView(curve)
+        val card = section("Typing")
+        card.addView(toggleRow("Adapt to apps", "Casual chat, formatted mail, lists in notes and literal code", settings.appAware) {
+            settings.appAware = it
+        })
+        card.addView(appText("Type alongside English", 16f, colors.text).apply { setPadding(0, dp(12), 0, dp(8)) })
+        card.addView(choiceRow(listOf("Off", "ES", "FR", "DE", "PT"), settings.language) {
+            settings.language = it
+        })
+        card.addView(appText("Spanish, French, German or Brazilian Portuguese", 13f, colors.muted).apply { setPadding(0, dp(6), 0, dp(10)) })
+        card.addView(toggleRow("Suggestions", "Show words above the keys", settings.suggestionsEnabled) {
+            settings.suggestionsEnabled = it
+            refreshPreview()
+        })
+        val strength = choiceRow(listOf("Gentle", "Balanced", "Strong"), settings.correctionLevel) {
+            settings.correctionLevel = it
+        }
+        strength.visibility = if (settings.autocorrectEnabled) View.VISIBLE else View.GONE
+        card.addView(toggleRow("Autocorrect", "Backspace once to undo a correction", settings.autocorrectEnabled) {
+            settings.autocorrectEnabled = it
+            strength.visibility = if (it) View.VISIBLE else View.GONE
+        })
+        card.addView(strength)
+        card.addView(toggleRow("Expand shortcuts", "Let autocorrect expand idk, btw and omw", settings.expandShortcuts) {
+            settings.expandShortcuts = it
+        })
+        card.addView(toggleRow("Auto-capitalize", "Start sentences with a capital", settings.autoCapitalizeEnabled) {
+            settings.autoCapitalizeEnabled = it
+        })
+        card.addView(toggleRow("Smart punctuation", "Use curly double quotes", settings.smartPunctuation) {
+            settings.smartPunctuation = it
+        })
+        card.addView(toggleRow("Adaptive touch", "Adapt to where your fingers land", settings.adaptiveTouch) {
+            settings.adaptiveTouch = it
+        })
+        card.addView(toggleRow("Glide typing", "Swipe through letters to spell English words", settings.glideTyping) {
+            settings.glideTyping = it
+        })
+        val learning = section("Personalisation")
+        learning.addView(toggleRow("Remember key positions",
+            "Keep average tap offsets for each layout on this device", settings.rememberTouch) {
+            settings.rememberTouch = it
             ParakeyImeService.instance?.applyAppearance()
         })
-        card.addView(toggleRow(
-            "Haptic feedback",
-            "A short vibration on every key",
-            settings.hapticsEnabled,
-        ) {
-            settings.hapticsEnabled = it
-            ParakeyImeService.instance?.applyAppearance()
+        learning.addView(toggleRow("Learn words and phrases",
+            "Remember frequent phrases of up to three words and corrections you undo. Stored on this device.", settings.learnPhrases) {
+            settings.learnPhrases = it
         })
-        card.addView(toggleRow(
-            "Key sounds",
-            "Play the system keyboard click",
-            settings.soundEnabled,
-        ) {
-            settings.soundEnabled = it
-            ParakeyImeService.instance?.applyAppearance()
+        learning.addView(appText("Reset learning", 14f, colors.accent, true).apply {
+            minimumHeight = dp(48)
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Reset learning?")
+                    .setMessage("Forget tap offsets, learned phrases and correction preferences. Your personal dictionary will stay.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Reset") { _, _ ->
+                        ParakeyImeService.instance?.resetLearning() ?: run {
+                            TypingMemory(context).clear()
+                            com.parakey.keyboard.keyboard.TouchProfile(context).reset()
+                        }
+                        Toast.makeText(context, "Learning reset", Toast.LENGTH_SHORT).show()
+                    }.show()
+            }
         })
-        card.addView(appText(
-            "Tip: long-press a letter for accents, or hold space and slide to move the cursor.",
-            10.5f,
-            colors.muted,
-        ).apply { setPadding(0, dp(10), 0, 0) })
-
         val personalRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, 0)
         }
         val personalText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        personalText.addView(appText("Personal dictionary", 13f, colors.text, bold = true))
-        personalCount = appText("", 10.5f, colors.muted).apply { setPadding(0, dp(2), 0, 0) }
+        personalText.addView(appText("Personal dictionary", 16f, colors.text))
+        personalCount = appText("", 13f, colors.muted).apply { setPadding(0, dp(2), 0, 0) }
         personalText.addView(personalCount)
         personalRow.addView(personalText, LinearLayout.LayoutParams(0, -2, 1f))
         val addWord = appText("Add word", 12f, colors.accent, bold = true).apply {
@@ -612,41 +704,164 @@ class MainActivity : android.app.Activity() {
             setRoundedBackground(colorWithAlpha(colors.accent, 20), 10f)
             setOnClickListener { showAddWordDialog() }
         }
+        personalRow.setOnClickListener {
+            val words = settings.personalWords.sorted()
+            if (words.isEmpty()) showAddWordDialog()
+            else AlertDialog.Builder(this)
+                .setTitle("Personal dictionary")
+                .setItems(words.toTypedArray()) { _, index ->
+                    val word = words[index]
+                    AlertDialog.Builder(this)
+                        .setTitle(word)
+                        .setMessage(settings.voiceAliases.entries.firstOrNull { it.value == word }?.let {
+                            "Recognised in dictation as “" + it.key + "”"
+                        } ?: "This word is protected from autocorrect.")
+                        .setPositiveButton("Keep", null)
+                        .setNegativeButton("Remove") { _, _ ->
+                            settings.removePersonalWord(word)
+                            refreshSetup()
+                        }.show()
+                }.show()
+        }
         personalRow.addView(addWord)
-        card.addView(personalRow)
-        return card
+        learning.addView(personalRow)
+
+        val feedback = section("Key feedback")
+        fun updateFeel() = ParakeyImeService.instance?.applyAppearance()
+        feedback.addView(toggleRow("Key previews", "Show the letter as you press it", settings.keyPreviews) {
+            settings.keyPreviews = it
+            updateFeel()
+        })
+        val vibration = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(sizeControl("Strength", settings.hapticPower, 5, 100) {
+                settings.hapticPower = it
+                updateFeel()
+            })
+            addView(sizeControl("Duration", settings.hapticLength, 5, 40, unit = "ms") {
+                settings.hapticLength = it
+                updateFeel()
+            })
+        }
+        val custom = toggleRow("Custom vibration", "Strength depends on your phone", settings.customHaptics) {
+            settings.customHaptics = it
+            vibration.visibility = if (it) View.VISIBLE else View.GONE
+            updateFeel()
+        }
+        fun showHaptics() {
+            custom.visibility = if (settings.hapticsEnabled) View.VISIBLE else View.GONE
+            vibration.visibility = if (settings.hapticsEnabled && settings.customHaptics) View.VISIBLE else View.GONE
+        }
+        feedback.addView(toggleRow("Haptic feedback", "", settings.hapticsEnabled) {
+            settings.hapticsEnabled = it
+            showHaptics()
+            updateFeel()
+        })
+        showHaptics()
+        feedback.addView(custom)
+        feedback.addView(vibration)
+        feedback.addView(toggleRow("Key sounds", "", settings.soundEnabled) {
+            settings.soundEnabled = it
+            updateFeel()
+        })
+        feedback.addView(sizeControl("Long press", settings.holdDelay, 200, 650, 25, "ms") {
+            settings.holdDelay = it
+            updateFeel()
+        })
+        feedback.addView(sizeControl("Spacebar travel per character", settings.cursorStep, 8, 24, 2, "dp") {
+            settings.cursorStep = it
+            updateFeel()
+        })
+
+        val voice = section("Dictation")
+        voice.addView(toggleRow("Stop after silence", "Finish after 1.6 seconds of quiet following speech", settings.silenceStop) {
+            settings.silenceStop = it
+        })
+        voice.addView(toggleRow("Grammar fixes", "Fix common verb forms in English dictation", settings.grammar) {
+            settings.grammar = it
+        })
+        voice.addView(toggleRow("Spoken punctuation", "Say “comma”, “question mark” or “new line”",
+            settings.spokenPunctuation) { settings.spokenPunctuation = it })
+        voice.addView(toggleRow("Remove fillers", "Skip hesitations like “um” and “uh”",
+            settings.cleanFillers) { settings.cleanFillers = it })
+        voice.addView(toggleRow("Format speech", "Add punctuation, group sentences and restore technical names",
+            settings.formatVoice) { settings.formatVoice = it })
+        voice.addView(toggleRow("Voice commands", "Say just “delete last word”, “new line” or “new paragraph”, then tap stop",
+            settings.voiceEdits) { settings.voiceEdits = it })
+        section("Clipboard").addView(toggleRow("Recent clips",
+            "Keep pasted clips for one hour. Turning this off clears saved clips.", settings.keepClips) {
+            settings.keepClips = it
+        })
     }
 
     private fun showAddWordDialog() {
-        val input = EditText(this).apply {
-            hint = "Name, place or word"
+        fun field(label: String) = EditText(this).apply {
+            hint = label
             setHintTextColor(colors.muted)
             setTextColor(colors.text)
             textSize = 16f
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            setRoundedBackground(colors.background, 10f, strokeColor = colors.border, strokeWidthDp = 1f)
+            isSingleLine = true
+            filters = arrayOf(android.text.InputFilter.LengthFilter(64))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setRoundedBackground(colors.background, 12f)
         }
-        AlertDialog.Builder(this)
+        val input = field("Name or word")
+        val spoken = field("Heard as in dictation (optional)")
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(16), dp(22), 0)
+            addView(input)
+            addView(spoken, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        }
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Add to personal dictionary")
-            .setView(input)
-            .setPositiveButton("Add") { _, _ ->
-                settings.addPersonalWord(input.text.toString())
-                refreshSetup()
-                Toast.makeText(this, "Word added — Parakey will leave it alone.", Toast.LENGTH_SHORT).show()
-            }
+            .setView(fields)
+            .setPositiveButton("Add", null)
             .setNegativeButton("Cancel", null)
             .show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val word = input.text.toString().trim()
+            if (word.length < 2) {
+                input.error = "Enter at least two characters"
+            } else {
+                settings.addPersonalWord(word, spoken.text.toString())
+                refreshSetup()
+                dialog.dismiss()
+            }
+        }
     }
 
     private fun buildThemeCard(): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(15), dp(16), dp(15))
-            background = roundedDrawable(this@MainActivity, colors.card, 18f, colors.border, 1f)
+        val card = group()
+        preview = KeyboardView(this).apply {
+            id = R.id.keyboard_preview
+            isEnabled = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        card.addView(appText("Appearance", 16f, colors.text, bold = true))
-        card.addView(appText("The keyboard follows this setting.", 12f, colors.muted).apply {
-            setPadding(0, dp(4), 0, dp(11))
+        refreshPreview()
+        val frame = object : FrameLayout(this) {
+            // Software canvases ignore clipToOutline.
+            override fun dispatchDraw(canvas: android.graphics.Canvas) {
+                if (canvas.isHardwareAccelerated) return super.dispatchDraw(canvas)
+                val radius = dp(14).toFloat()
+                canvas.save()
+                canvas.clipPath(android.graphics.Path().apply {
+                    addRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, android.graphics.Path.Direction.CW)
+                })
+                super.dispatchDraw(canvas)
+                canvas.restore()
+            }
+        }.apply {
+            setRoundedBackground(colors.background, 14f)
+            clipToOutline = true
+            contentDescription = "Try this keyboard in the test pad"
+            setOnClickListener { openTestPad() }
+            addView(preview, FrameLayout.LayoutParams(-1, -2))
+        }
+        card.addView(frame, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(9)
+            bottomMargin = dp(12)
         })
         val modes = listOf(
             "system" to "System",
@@ -657,145 +872,78 @@ class MainActivity : android.app.Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        for ((index, mode) in modes.withIndex()) {
-            val (value, label) = mode
+        row.setRoundedBackground(colors.background, 16f)
+        row.setPadding(dp(3), dp(3), dp(3), dp(3))
+        for ((value, label) in modes) {
             val selected = settings.theme == value
-            val button = appText(label, 11.5f, if (selected) colors.onAccent else colors.muted, bold = true).apply {
+            val button = appText(label, 13f, if (selected) colors.text else colors.muted, selected).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(4), dp(9), dp(4), dp(9))
-                setRoundedBackground(
-                    if (selected) colors.accent else colors.background,
-                    11f,
-                    rippleColor = colorWithAlpha(colors.accent, 40),
-                    strokeColor = if (selected) colors.accent else colors.border,
-                    strokeWidthDp = 1f,
-                )
+                minimumHeight = dp(44)
+                isSelected = selected
+                setRoundedBackground(if (selected) colors.card else Color.TRANSPARENT, 13f,
+                    colorWithAlpha(colors.accent, 30))
                 setOnClickListener {
-                    if (settings.theme != value) {
+                    if (!selected) {
                         settings.theme = value
                         ParakeyImeService.instance?.applyAppearance()
                         recreate()
                     }
                 }
             }
-            row.addView(button, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                marginEnd = if (index != modes.lastIndex) dp(5) else 0
-            })
+            row.addView(button, LinearLayout.LayoutParams(0, -1, 1f))
         }
         card.addView(row)
-
-        card.addView(appText("Accent colour", 11.5f, colors.muted, bold = true).apply {
-            setPadding(0, dp(14), 0, dp(7))
-        })
-        val accents = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        for ((index, name) in KeyboardTheme.accents.withIndex()) {
+        val accents = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        for (name in KeyboardTheme.accents) {
             val accent = KeyboardTheme.accentPalette(name, night)
             val selected = settings.accent == name
-            val swatch = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                setPadding(dp(2), dp(7), dp(2), dp(7))
-                setRoundedBackground(
-                    if (selected) colorWithAlpha(accent.color, 30) else Color.TRANSPARENT,
-                    12f,
-                    strokeColor = if (selected) accent.color else Color.TRANSPARENT,
-                    strokeWidthDp = 1.5f,
-                )
+            val swatch = FrameLayout(this).apply {
+                contentDescription = name.replaceFirstChar { it.uppercase() }
+                isSelected = selected
                 setOnClickListener {
-                    if (settings.accent != name) {
+                    if (!selected) {
                         settings.accent = name
                         ParakeyImeService.instance?.applyAppearance()
                         recreate()
                     }
                 }
             }
-            val dot = View(this).apply {
-                background = roundedDrawable(this@MainActivity, accent.color, 20f)
-            }
-            swatch.addView(dot, LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-            })
-            swatch.addView(appText(name.replaceFirstChar { it.uppercase() }, 9.5f, if (selected) colors.text else colors.muted).apply {
+            val dot = appText(if (selected) "✓" else "", 19f, colors.onAccent, true).apply {
                 gravity = Gravity.CENTER
-                setPadding(0, dp(4), 0, 0)
-            })
-            accents.addView(swatch, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                marginEnd = if (index != KeyboardTheme.accents.lastIndex) dp(3) else 0
-            })
+                setRoundedBackground(accent.color, 18f)
+            }
+            swatch.addView(dot, FrameLayout.LayoutParams(dp(32), dp(32), Gravity.CENTER))
+            accents.addView(swatch, LinearLayout.LayoutParams(0, dp(58), 1f))
         }
         card.addView(accents)
-
-        // Small live preview of the keyboard palette.
-        val preview = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(12), 0, 0)
-        }
-        val previewPalette = KeyboardTheme.palette(this, settings.theme, settings.accent)
-        for ((index, color) in listOf(previewPalette.key, previewPalette.special, previewPalette.accent).withIndex()) {
-            val chip = View(this).apply {
-                background = roundedDrawable(this@MainActivity, color, 9f)
-            }
-            preview.addView(chip, LinearLayout.LayoutParams(0, dp(30), 1f).apply {
-                marginEnd = if (index != 2) dp(5) else 0
-            })
-        }
-        card.addView(preview)
         return card
+    }
+
+    private fun refreshPreview() {
+        preview.applyStyle(settings, landscape = true)
+        preview.setSuggestions(if (settings.suggestionsEnabled) listOf("I", "the", "you") else emptyList())
     }
 
     private fun buildUpdateCard(): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(15), dp(16), dp(15))
-            background = roundedDrawable(this@MainActivity, colors.card, 18f, colors.border, 1f)
+            background = roundedDrawable(this@MainActivity, colors.card, 20f)
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
         }
         card.addView(appText("Parakey ${BuildConfig.VERSION_NAME}", 16f, colors.text, bold = true))
-        updateStatus = appText("Updates are checked once a day over HTTPS.", 12f, colors.muted).apply {
+        updateStatus = appText("Check for a newer version of Parakey.", 12f, colors.muted).apply {
             setPadding(0, dp(4), 0, dp(10))
         }
         card.addView(updateStatus)
 
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(2), 0, dp(4))
-        }
-        val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        textCol.addView(appText("Check for updates", 13f, colors.text, bold = true))
-        textCol.addView(appText("Daily check; installs only after you confirm.", 10.5f, colors.muted).apply {
-            setPadding(0, dp(2), 0, 0)
+        card.addView(toggleRow("Check daily", "", settings.autoUpdateCheck) {
+            settings.autoUpdateCheck = it
+            if (it) checkForUpdates(silent = true)
         })
-        row.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
-        val switch = Switch(this).apply {
-            isChecked = settings.autoUpdateCheck
-            setOnCheckedChangeListener { _, value ->
-                settings.autoUpdateCheck = value
-                if (value) checkForUpdates(silent = true)
-            }
-        }
-        row.addView(switch, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(10) })
-        card.addView(row)
-
-        val downloadRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(2), 0, dp(4))
-        }
-        val downloadText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        downloadText.addView(appText("Download updates automatically", 13f, colors.text, bold = true))
-        downloadText.addView(appText("Android still asks before installing.", 10.5f, colors.muted).apply {
-            setPadding(0, dp(2), 0, 0)
+        card.addView(toggleRow("Auto-download updates", "Android asks before installing", settings.autoUpdateDownload) {
+            settings.autoUpdateDownload = it
         })
-        downloadRow.addView(downloadText, LinearLayout.LayoutParams(0, -2, 1f))
-        val downloadSwitch = Switch(this).apply {
-            isChecked = settings.autoUpdateDownload
-            setOnCheckedChangeListener { _, value -> settings.autoUpdateDownload = value }
-        }
-        downloadRow.addView(downloadSwitch, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(10) })
-        card.addView(downloadRow)
 
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1018,6 +1166,9 @@ class MainActivity : android.app.Activity() {
         stepEnable.primary.text = if (isSelected) "Keyboard settings" else "Enable keyboard"
 
         val modelReady = repository.isInstalled()
+        if (modelReady && isEnabled && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            ParakeetEngine.get(this).preload()
+        }
         if (downloading) {
             setPill(stepModel.status, "DOWNLOADING", colors.warning)
         } else if (modelReady) {
@@ -1046,6 +1197,19 @@ class MainActivity : android.app.Activity() {
             append("${settings.personalWords.size} word")
             if (settings.personalWords.size != 1) append("s")
             append(" · never autocorrected")
+        }
+        setupTitle.text = when {
+            !isEnabled -> "Enable Parakey"
+            !isSelected -> "Choose Parakey"
+            else -> "Keyboard setup"
+        }
+        setupSummary.text = when {
+            downloading -> "Downloading speech model…"
+            !isEnabled -> "Set up typing and offline dictation"
+            !isSelected -> "Enabled · Select as your keyboard"
+            !modelReady -> "Typing ready · Add offline dictation"
+            !micGranted -> "Allow microphone access to dictate"
+            else -> "Typing and offline dictation ready"
         }
         if (!isSelected) {
             tryField.hint = "Enable Parakey, then tap here to try it…"
@@ -1084,6 +1248,7 @@ class MainActivity : android.app.Activity() {
 
     private fun startDownload() {
         downloading = true
+        refreshSetup()
         stepModel.progress?.visibility = View.VISIBLE
         stepModel.progress?.progress = 0
         stepModel.note?.text = "Downloading… 0%"
@@ -1122,6 +1287,7 @@ class MainActivity : android.app.Activity() {
                     stepModel.progress?.visibility = View.GONE
                     stepModel.primary.isEnabled = true
                     stepModel.primary.text = "Download model"
+                    refreshSetup()
                     stepModel.note?.text = "Download failed: $message"
                     setPill(stepModel.status, "FAILED", colors.danger)
                     AlertDialog.Builder(this@MainActivity)
@@ -1155,7 +1321,7 @@ class MainActivity : android.app.Activity() {
         if (Build.VERSION.SDK_INT >= 23 && shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
             AlertDialog.Builder(this)
                 .setTitle("Microphone access")
-                .setMessage("Parakey needs the microphone only while you hold or tap the mic key. Audio is transcribed on this phone.")
+                .setMessage("Parakey needs the microphone only while you dictate. Audio is transcribed on this phone.")
                 .setPositiveButton("Continue") { _, _ ->
                     requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MIC)
                 }

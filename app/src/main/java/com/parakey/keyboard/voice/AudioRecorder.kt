@@ -17,6 +17,7 @@ class AudioRecorder(
     private val onAmplitude: (Float) -> Unit,
     private val onError: (String) -> Unit,
     private val onAutoStop: () -> Unit,
+    private val silenceStop: Boolean = false,
     private val maxDurationMs: Int = 60_000,
 ) {
     companion object {
@@ -30,6 +31,7 @@ class AudioRecorder(
     }
 
     private val sampleRate = 16_000
+    private val silence = SpeechEnd(sampleRate)
     private val lock = Any()
     private val chunks = ArrayList<ShortArray>()
     private var totalSamples = 0
@@ -97,6 +99,7 @@ class AudioRecorder(
         }
         try {
             audioRecord.startRecording()
+            check(audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone unavailable" }
         } catch (t: Throwable) {
             running = false
             started = false
@@ -122,7 +125,8 @@ class AudioRecorder(
                 break
             }
             if (read <= 0) {
-                if (read == AudioRecord.ERROR_INVALID_OPERATION || read == AudioRecord.ERROR_BAD_VALUE) {
+                if (!running) break
+                if (read < 0) {
                     onError("Microphone read failed ($read).")
                     break
                 }
@@ -148,7 +152,7 @@ class AudioRecorder(
             val level = (rms * 9f).coerceIn(0.02f, 1f)
             onAmplitude(level)
             synchronized(lock) {
-                if (totalSamples * 1000L / sampleRate >= maxDurationMs) {
+                if (totalSamples * 1000L / sampleRate >= maxDurationMs || (silenceStop && silence.update(rms, read))) {
                     running = false
                 }
             }
@@ -231,4 +235,23 @@ class AudioRecorder(
     }
 
     fun isRecording(): Boolean = started
+}
+
+/** Count samples instead of callbacks, since record buffer sizes vary across phones. */
+internal class SpeechEnd(private val rate: Int) {
+    private var voiced = 0
+    private var quiet = 0
+    private var floor = .003f
+
+    fun update(rms: Float, samples: Int): Boolean {
+        if (rms > maxOf(.012f, floor * 3)) {
+            voiced = minOf(rate, voiced + samples)
+            quiet = 0
+        } else {
+            floor = .97f * floor + .03f * rms
+            quiet += samples
+            if (quiet > rate / 3 && voiced < rate / 5) voiced = 0
+        }
+        return voiced >= rate / 5 && quiet >= rate * 16 / 10
+    }
 }

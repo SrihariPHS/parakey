@@ -62,3 +62,28 @@ SOFTWARE.
 ## Android SDK
 
 - Android platform APIs and build tools are used under the Android SDK licence.
+
+## English next-word frequencies
+
+- Derived from the [Tatoeba English CC0 export](https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences_CC0.tsv.bz2) dated 2026-12-12, CC0 1.0.
+- Source SHA-256: 5f618742ccf2485934b2f56573d6b4f61bc7a6ccc6e87e0c12ddb6a47f554cfa
+- Rebuild with `python3 scripts/build-phrases.py /path/to/eng_sentences_CC0.tsv.bz2`.
+
+The 8-bit next-word model in `app/src/main/res/raw/nextword.bin` uses the same
+CC0 export and the LatinIME vocabulary above. To rebuild it from the project
+root with PyTorch and NumPy, run
+`python3 scripts/train-keyboard.py /path/to/eng_sentences_CC0.tsv.bz2`.
+The Android app evaluates the model in Kotlin and does not bundle PyTorch.
+
+## Additional LatinIME dictionaries
+
+The optional Spanish, French, German and Brazilian Portuguese suggestion lists
+come from [Android LatinIME dictionaries](https://android.googlesource.com/platform/packages/inputmethods/LatinIME/+/refs/heads/main/dictionaries/)
+under Apache-2.0. The source files are `es_wordlist.combined.gz`,
+`fr_wordlist.combined.gz`, `de_wordlist.combined.gz` and
+`pt_BR_wordlist.combined.gz`. To rebuild the filtered lists and accent-insensitive
+keys, run `python3 scripts/languages.py /path/to/dictionaries`.
+
+The spelling candidate index is an independent Kotlin implementation of
+the symmetric delete approach described by [SymSpell](https://github.com/wolfgarbe/SymSpell).
+No SymSpell code or dictionaries are bundled.

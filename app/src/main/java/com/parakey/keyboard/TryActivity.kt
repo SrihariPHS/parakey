@@ -205,7 +205,7 @@ class TryActivity : android.app.Activity() {
 
         content.addView(text("Send a message", 22f, colors.text, bold = true))
         content.addView(text(
-            "Type with the keys, or tap the mint mic and speak. Everything stays on this phone.",
+            "Tap the mic and speak. Tap the square to finish or × to cancel. You can keep typing.",
             12.5f,
             colors.muted,
         ).apply { setPadding(0, dp(5), 0, dp(12)) })
@@ -255,7 +255,7 @@ class TryActivity : android.app.Activity() {
         pin.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
         passwordCard.addView(pin)
         passwordCard.addView(text(
-            "Number fields get a dedicated 3×4 numeric pad and never show word suggestions.",
+            "PINs use a digits-only pad. Voice, suggestions and clipboard history stay hidden.",
             10.5f,
             colors.muted,
         ).apply { setPadding(0, dp(7), 0, 0) })

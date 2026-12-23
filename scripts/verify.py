@@ -2235,34 +2235,22 @@ def build_checks(h: Harness) -> None:
         time.sleep(0.5)
         first = h.field_text("field_message")
         h.clear_field()
-        h.debug("insert", text="COPIED_TEXT")
-        time.sleep(0.2)
+        # A new system clip leaves the previously pasted clip in history.
+        h.debug("set_clipboard", text="OTHER_CLIP")
         h.tap_rect("clip")
-        h.tap_clipboard("selectAll")
-        time.sleep(0.5)
-        h.tap_clipboard("copy")
-        time.sleep(0.4)
-        h.tap_clipboard("close")
-        time.sleep(0.3)
-        h.clear_field()
-        h.tap_rect("clip")
-        # The copied text is now the newest recent row; tap that row rather
-        # than a Paste button, which no longer exists.
         recent = h.state(refresh=True).get("clipboardRecent") or []
-        if not recent:
-            raise RuntimeError("clipboard history is empty after copy")
-        if recent[0] != "COPIED_TEXT":
-            h.tap_clipboard("item0")
-            time.sleep(0.4)
-            recent = h.state(refresh=True).get("clipboardRecent") or []
+        if "FIRST_CLIP" not in recent:
+            raise RuntimeError("pasted text missing from clipboard history")
         h.tap_clipboard("item0")
         time.sleep(0.5)
         second = h.field_text("field_message")
-        return first == "FIRST_CLIP" and second == "COPIED_TEXT", f"first={first!r} second={second!r}"
+        return first == "FIRST_CLIP" and second == "FIRST_CLIP", f"first={first!r} second={second!r}"
 
     def r_status():
         h.start_activity(MAIN)
         time.sleep(1.2)
+        if not h.find_node(resource_id="setup_details"):
+            h.tap_node("setup_row")
         root = h.dump_ui()
         xml = " ".join(node.attrib.get("text", "") for node in root.iter("node"))
         ok = "READY" in xml and ("SELECTED" in xml or "ENABLED" in xml)
@@ -2327,7 +2315,7 @@ def build_checks(h: Harness) -> None:
     h.check("R02", "Real life", "Fill a contact form with the keyboard", r_form)
     h.check("R03", "Real life", "Password field masks and blocks voice", r_password)
     h.check("R04", "Real life", "Clear-all button clears the form", r_clear)
-    h.check("R06", "Real life", "Clipboard copy and paste work", r_clipboard)
+    h.check("R06", "Real life", "System clipboard and recent clips paste correctly", r_clipboard)
     h.check("R09", "Real life", "Random-tap monkey run is crash-free", r_monkey)
     h.check("R10", "Real life", "Relaunch keeps IME and model ready", r_relaunch)
 

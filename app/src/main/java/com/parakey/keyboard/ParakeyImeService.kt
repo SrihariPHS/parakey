@@ -22,7 +22,6 @@ import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.widget.Toast
-import com.parakey.keyboard.keyboard.KeyboardDimens
 import com.parakey.keyboard.keyboard.KeyboardPage
 import com.parakey.keyboard.keyboard.KeyboardTheme
 import com.parakey.keyboard.keyboard.KeyboardView
@@ -46,12 +45,56 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val predictions = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "parakey-predictions").apply { priority = Thread.NORM_PRIORITY - 1 }
+    }
+    private var currentContext: String? = null
+    private var currentRanking = emptyList<String>()
+    @Volatile private var predictionRequest = 0L
+
+    private fun forgetContext() {
+        predictionRequest++
+        currentContext = null
+        currentRanking = emptyList()
+    }
+
+    // Serve the phrase table immediately. Publish neural results only into the same active context.
+    private fun ranking(previous: String): List<String> {
+        if (previous == currentContext) return currentRanking
+        val request = ++predictionRequest
+        currentContext = previous
+        currentRanking = SuggestionEngine.ranked(previous, emptyList())
+        if (previous.isNotEmpty() && !predictions.isShutdown &&
+            getSystemService(android.os.PowerManager::class.java)?.isPowerSaveMode != true) {
+            predictions.execute {
+                if (request != predictionRequest) return@execute
+                val result = SuggestionEngine.ranked(previous)
+                mainHandler.post {
+                    if (request == predictionRequest && currentRanking != result) {
+                        currentRanking = result
+                        refreshSuggestions()
+                    }
+                }
+            }
+        }
+        return currentRanking
+    }
+
+    private val captureWorker = Executors.newSingleThreadExecutor()
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "parakey-worker").apply { priority = Thread.NORM_PRIORITY }
     }
 
+    private lateinit var host: com.parakey.keyboard.keyboard.KeyboardHost
     private lateinit var keyboardView: KeyboardView
     private lateinit var settings: SettingsStore
+    private val memory by lazy { TypingMemory(this) }
+
+    fun resetLearning() {
+        memory.clear()
+        if (::keyboardView.isInitialized) keyboardView.resetCalibration()
+        else com.parakey.keyboard.keyboard.TouchProfile(this).reset()
+    }
     private lateinit var modelRepository: ModelRepository
 
     private val engine: ParakeetEngine by lazy { ParakeetEngine.get(this) }
@@ -59,17 +102,35 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     private var recorder: AudioRecorder? = null
     private var dictationActive = false
     private var transcribing = false
-    private var generation = 0
+    @Volatile private var generation = 0
     private var passwordField = false
     private var numericField = false
+    private var language: com.parakey.keyboard.text.CompanionLanguage? = null
+    private enum class Style { DEFAULT, CHAT, MAIL, NOTES, CODE }
+    private var style = Style.DEFAULT
+
+    private fun configureEditor(info: EditorInfo?) {
+        style = if (info == null || !settings.appAware || passwordField || numericField) Style.DEFAULT
+        else when (info.packageName) {
+            "com.whatsapp", "org.telegram.messenger", "com.google.android.apps.messaging", "com.discord" -> Style.CHAT
+            "com.google.android.gm", "com.microsoft.office.outlook" -> Style.MAIL
+            "com.google.android.keep", "md.obsidian", "com.samsung.android.app.notes" -> Style.NOTES
+            "com.termux", "com.foxdebug.acodefree", "com.foxdebug.acode", "com.rhmsoft.code" -> Style.CODE
+            else -> Style.DEFAULT
+        }
+        autoCorrectAllowed = info != null && allowsAutoCorrect(info) && style != Style.CODE
+        val id = settings.language
+        if (id == 0) language = null
+        else if (autoCorrectAllowed && language?.id != id) language = com.parakey.keyboard.text.CompanionLanguage(this, id)
+    }
+
     private var autoCorrectAllowed = true
+    private data class DeletedWord(val removed: String, val left: String, val right: String)
+    private var deletedByVoice: DeletedWord? = null
     private var lastInsertedText: String? = null
     private var lastInsertedLength = 0
     private var lastCorrectionApplied: String? = null
     private var lastCorrectionRestore: String? = null
-    private var lastSelectedText: String? = null
-    private var copyAttempts = 0
-    private var copySuccesses = 0
     private var correctionsApplied = 0
     private var suggestionsCommitted = 0
 
@@ -80,15 +141,30 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         super.onCreate()
         instance = this
         settings = SettingsStore(this)
-        SuggestionEngine.initialize(this)
         modelRepository = ModelRepository(this)
         if (modelRepository.isInstalled()) {
             engine.preload()
         }
+        SuggestionEngine.initialize(this)
+    }
+
+    override fun onDestroy() {
+        cancelDictation()
+        if (::keyboardView.isInitialized) {
+            keyboardView.finishTyping()
+            onClipboardClose()
+        }
+        forgetContext()
+        predictions.shutdown()
+        captureWorker.shutdown()
+        worker.shutdown()
+        if (instance === this) instance = null
+        super.onDestroy()
     }
 
     override fun onCreateInputView(): View {
-        keyboardView = KeyboardView(this)
+        host = com.parakey.keyboard.keyboard.KeyboardHost(this)
+        keyboardView = host.keys
         keyboardView.listener = this
         applyAppearance()
         keyboardView.setOnApplyWindowInsetsListener { _, insets ->
@@ -101,30 +177,44 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             keyboardView.setBottomInset(bottom)
             insets
         }
-        return keyboardView
+        return host
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        if (!::host.isInitialized || !host.floating || !host.isLaidOut) return
+        outInsets.contentTopInsets = host.rootView.height
+        outInsets.visibleTopInsets = host.rootView.height
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+        outInsets.touchableRegion.set(host.windowBounds())
     }
 
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
         super.onStartInput(info, restarting)
-        if (!::keyboardView.isInitialized) return
+        if (!restarting) {
+            cancelDictation()
+            if (::keyboardView.isInitialized) keyboardView.finishTyping()
+            forgetContext()
+        }
+        passwordField = info != null && isPasswordField(info)
         numericField = info != null && isNumericField(info)
+        configureEditor(info)
         applyAppearance()
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         if (!::keyboardView.isInitialized) return
+        if (!restarting || info?.let(::isPasswordField) == true) hideUndo()
         passwordField = info != null && isPasswordField(info)
-        autoCorrectAllowed = info != null && allowsAutoCorrect(info)
         numericField = info != null && isNumericField(info)
+        configureEditor(info)
         applyAppearance()
-        val showNumeric = settings.numericPadEnabled && numericField
-        keyboardView.setNumericOnly(showNumeric)
-        keyboardView.hideClipboardMode()
-        if (showNumeric) {
+        onClipboardClose()
+        if (numericField) {
             cancelDictation()
             keyboardView.setMicEnabled(false, "Number pad")
-            keyboardView.setStatus("Number pad")
+            keyboardView.setStatus(if (passwordField) "PIN" else "Number pad")
             keyboardView.setSuggestions(emptyList())
         } else if (passwordField) {
             cancelDictation()
@@ -132,7 +222,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             keyboardView.setStatus("Voice typing is off in password fields")
         } else {
             keyboardView.setMicEnabled(true)
-            keyboardView.setStatus("Tap the mic and speak")
+            if (!keyboardView.isVoiceMode()) keyboardView.setStatus("Tap the mic and speak")
         }
         keyboardView.showUndo(false)
         keyboardView.setShiftState(initialShift(info))
@@ -153,7 +243,12 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        if (::keyboardView.isInitialized) {
+            keyboardView.finishTyping()
+            onClipboardClose()
+        }
         cancelDictation()
+        forgetContext()
         super.onFinishInputView(finishingInput)
     }
 
@@ -164,34 +259,150 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onWindowHidden() {
         cancelDictation()
+        forgetContext()
         super.onWindowHidden()
     }
 
     private fun wordBeforeCursor(): String {
         val before = currentInputConnection?.getTextBeforeCursor(64, 0)?.toString().orEmpty()
-        return Regex("[A-Za-z']+$").find(before)?.value.orEmpty()
+        return SuggestionEngine.currentWord(before)
     }
 
+    private fun canRemember() = !passwordField &&
+        (currentInputEditorInfo?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
+
+    private fun vocabulary() = if (canRemember()) settings.personalWords + memory.protectedWords()
+        else settings.personalWords
+
+    private fun identifier(before: String): Boolean {
+        val token = before.takeLastWhile { !it.isWhitespace() }
+        return token.any { it in "@:/_0123456789" } || '.' in token.dropLast(1)
+    }
+
+    private fun correctAtBoundary(separator: String): Boolean {
+        val ic = currentInputConnection ?: return false
+        val before = ic.getTextBeforeCursor(96, 0)?.toString() ?: return false
+        val word = SuggestionEngine.currentWord(before)
+        if (word.isEmpty() || language?.protects(word) == true || identifier(before) ||
+            ic.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true) return false
+        val previous = SuggestionEngine.context(before)
+        val replacement = SuggestionEngine.correct(word, vocabulary(), allowTwoEdit = true,
+            context = previous, ranking = ranking(previous), level = if (style == Style.CHAT) 0 else settings.correctionLevel,
+            expandShortcuts = settings.expandShortcuts) ?: return false
+        val corrected = if (!settings.autoCapitalizeEnabled && word.first().isLowerCase())
+            replacement.replaceFirstChar { it.lowercaseChar() } else replacement
+        if (corrected == word) return false
+        return replaceSuffix(ic, word, corrected + separator, word + separator, "Auto-corrected")
+    }
+
+    private fun replaceSuffix(ic: InputConnection, word: String, applied: String, restore: String, label: String): Boolean {
+        if (!ic.getSelectedText(0).isNullOrEmpty() || ic.getTextBeforeCursor(word.length, 0)?.toString() != word) return false
+        ic.beginBatchEdit()
+        try {
+            if (!ic.deleteSurroundingText(word.length, 0)) return false
+            if (!ic.commitText(applied, 1)) {
+                ic.commitText(word, 1)
+                return false
+            }
+        } finally {
+            ic.endBatchEdit()
+        }
+        lastCorrectionApplied = applied
+        lastCorrectionRestore = restore
+        correctionsApplied++
+        keyboardView.showUndo(true)
+        keyboardView.setStatus(label)
+        refreshShiftAfterEdit()
+        refreshSuggestions()
+        return true
+    }
+
+    private fun remember(before: String, word: String) {
+        if (canRemember() && autoCorrectAllowed && settings.learnPhrases &&
+            !identifier(before)) {
+            memory.record(SuggestionEngine.context(before), word)
+        }
+    }
+
+    private var revision: SuggestionEngine.Revision? = null
+
     private fun refreshSuggestions() {
+        revision = null
         if (!::keyboardView.isInitialized) return
-        if (!settings.suggestionsEnabled || passwordField || numericField || keyboardView.isNumericOnly()) {
+        keyboardView.showAlternatives = settings.suggestionsEnabled && autoCorrectAllowed
+        keyboardView.glideEnabled = settings.glideTyping && autoCorrectAllowed && !passwordField && !numericField
+        val adaptive = settings.adaptiveTouch && canRemember()
+        keyboardView.glideVocabulary = emptySet()
+        keyboardView.glidePredictions = emptyList()
+        if ((!settings.suggestionsEnabled && !adaptive && !keyboardView.glideEnabled) || !autoCorrectAllowed || passwordField || numericField || keyboardView.isNumericOnly()) {
+            forgetContext()
+            keyboardView.setTypingContext(false, "", emptyList())
             keyboardView.setSuggestions(emptyList())
             return
         }
         val before = currentInputConnection?.getTextBeforeCursor(96, 0)?.toString().orEmpty()
+        if (identifier(before) || editingExistingText()) {
+            if (keyboardView.hasSwipeChoices()) hideUndo()
+            forgetContext()
+            keyboardView.setTypingContext(false, "", emptyList())
+            keyboardView.setSuggestions(emptyList())
+            return
+        }
         val word = SuggestionEngine.currentWord(before)
-        val previous = SuggestionEngine.previousWord(before)
-        val personal = settings.personalWords
-        val suggestions = SuggestionEngine.suggestions(word, previous, personal).toMutableList()
-        if (word.length >= 2 && !SuggestionEngine.isKnown(word, personal) && suggestions.size < 3) {
+        if (keyboardView.hasSwipeChoices() && lastInsertedText?.let { before.endsWith(it) } != true) hideUndo()
+        val previous = SuggestionEngine.context(before)
+        val personal = vocabulary()
+        val preferred = if (canRemember()) memory.following(previous) else emptyList()
+        keyboardView.glideVocabulary = personal
+        val ranking = ranking(previous)
+        keyboardView.glidePredictions = preferred + SuggestionEngine.nextWords(previous, ranking = ranking)
+        val suggestions = SuggestionEngine.suggestions(word, previous, personal, preferred, ranking).toMutableList()
+        val mixed = language?.candidates(word).orEmpty()
+        if (style == Style.CHAT) {
+            val symbol = when (word.lowercase()) {
+                "love" -> "❤️"
+                "lol", "haha" -> "😂"
+                "thanks" -> "🙏"
+                "happy" -> "😊"
+                "birthday" -> "🎂"
+                "nice", "great" -> "👍"
+                else -> null
+            }
+            if (symbol != null) suggestions.add(0, symbol)
+        }
+        if (mixed.isNotEmpty()) {
+            val next = mixed.firstOrNull { !it.equals(word, true) }
+            if (language?.protects(word) == true && !SuggestionEngine.isKnown(word, personal)) {
+                suggestions.clear()
+                suggestions.addAll(mixed.filter { !it.equals(word, true) })
+            } else if (next != null && next !in suggestions) suggestions.add(minOf(1, suggestions.size), next)
+        }
+        val spatial = if (adaptive) keyboardView.touchSuggestion(word) else null
+        if (spatial != null && personal.none { it.equals(word, true) }) {
+            suggestions.remove(spatial)
+            suggestions.add(0, spatial)
+        }
+        if (canRemember() && word.length >= 2 && language?.protects(word) != true && !SuggestionEngine.isKnown(word, personal) && suggestions.size < 3) {
             val addChip = "＋ $word"
             if (!suggestions.contains(addChip)) suggestions.add(addChip)
         }
-        keyboardView.setSuggestions(suggestions.take(3))
+        if (settings.suggestionsEnabled && settings.correctionLevel > 0 && language == null &&
+            !keyboardView.hasSwipeChoices() && word.length >= 2) {
+            revision = SuggestionEngine.revision(before, personal)
+            revision?.let { suggestions.add(0, it.replacement) }
+        }
+        keyboardView.setTypingContext(adaptive, word, suggestions)
+        keyboardView.setSuggestions(if (settings.suggestionsEnabled) suggestions.take(3) else emptyList())
+    }
+
+    private fun editingExistingText(): Boolean {
+        val editor = currentInputConnection ?: return true
+        return !editor.getSelectedText(0).isNullOrEmpty() ||
+            editor.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true
     }
 
     override fun onSuggestion(text: String) {
-        if (text.isBlank()) return
+        if (text.isBlank() || !autoCorrectAllowed || editingExistingText()) return
         if (text.startsWith("＋ ")) {
             val word = text.removePrefix("＋ ").trim()
             if (word.isNotEmpty()) {
@@ -202,12 +413,31 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
         val ic = currentInputConnection ?: return
-        hideUndo()
-        val word = wordBeforeCursor()
-        if (word.isNotEmpty()) {
-            ic.deleteSurroundingText(word.length, 0)
+        if (text.codePoints().anyMatch { it >= 0x1F000 || it == 0x2764 }) {
+            if (ic.getTextBeforeCursor(1, 0)?.lastOrNull()?.isLetterOrDigit() == true) onText(" ")
+            return onText(text)
         }
-        ic.commitText("$text ", 1)
+        val edit = revision
+        if (keyboardView.hasSwipeChoices() && lastInsertedText?.let {
+                ic.getTextBeforeCursor(it.length, 0)?.toString() == it } != true) return hideUndo()
+        hideUndo()
+        if (edit != null && text == edit.replacement) {
+            replaceSuffix(ic, edit.original, "$text ", edit.original, "Phrase updated")
+            return
+        }
+        val word = wordBeforeCursor()
+        val before = ic.getTextBeforeCursor(96, 0)?.toString().orEmpty().dropLast(word.length)
+        ic.beginBatchEdit()
+        try {
+            if (word.isNotEmpty() && !ic.deleteSurroundingText(word.length, 0)) return
+            if (!ic.commitText("$text ", 1)) {
+                if (word.isNotEmpty()) ic.commitText(word, 1)
+                return
+            }
+            remember(before, text)
+        } finally {
+            ic.endBatchEdit()
+        }
         suggestionsCommitted++
         refreshShiftAfterEdit()
         refreshSuggestions()
@@ -215,14 +445,16 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onFinishInput() {
         super.onFinishInput()
+        deletedByVoice = null
+        forgetContext()
         cancelDictation()
         if (::keyboardView.isInitialized) {
             keyboardView.setNumericOnly(false)
             numericField = false
             keyboardView.hideVoiceMode()
-            keyboardView.hideClipboardMode()
-            keyboardView.setSuggestions(emptyList())
+            onClipboardClose()
             keyboardView.showUndo(false)
+            keyboardView.setSuggestions(emptyList())
         }
         lastInsertedText = null
         lastInsertedLength = 0
@@ -230,31 +462,36 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onEvaluateFullscreenMode(): Boolean = false
 
+    override fun onGlide(word: String) {
+        if (passwordField || numericField || !autoCorrectAllowed) return
+        val ic = currentInputConnection ?: return
+        hideUndo()
+        val insertion = TextPostProcessor.prependSpaceIfNeeded(ic.getTextBeforeCursor(1, 0), word)
+        val prior = ic.getTextBeforeCursor(96, 0)?.toString().orEmpty()
+        if (ic.commitText(insertion, 1)) {
+            remember(prior.trimEnd() + " ", word)
+            lastInsertedText = insertion
+            lastInsertedLength = insertion.length
+            keyboardView.setStatus(word)
+            keyboardView.showUndo(true)
+        }
+        refreshShiftAfterEdit()
+        refreshSuggestions()
+    }
+
     override fun onText(text: String) {
         if (text.isEmpty()) return
         hideUndo()
         val ic = currentInputConnection
-        if (ic != null && settings.autocorrectEnabled && autoCorrectAllowed && text in setOf(".", ",", "!", "?")) {
-            if (ic.getTextBeforeCursor(1, 0)?.toString() == " ") {
-                ic.deleteSurroundingText(1, 0)
-            }
-            val word = wordBeforeCursor()
-            val correction = SuggestionEngine.correct(word, settings.personalWords, allowTwoEdit = true)
-            if (correction != null && !correction.equals(word, ignoreCase = true)) {
-                val applied = "$correction$text"
-                val restore = "$word$text"
-                ic.deleteSurroundingText(word.length, 0)
-                ic.commitText(applied, 1)
-                lastCorrectionApplied = applied
-                lastCorrectionRestore = restore
-                lastInsertedText = null
-                lastInsertedLength = 0
-                correctionsApplied++
-                keyboardView.showUndo(true)
-                keyboardView.setStatus("Auto-corrected · UNDO")
-                refreshShiftAfterEdit()
-                refreshSuggestions()
-                return
+        var completed: String? = null
+        if (ic != null && autoCorrectAllowed && text in setOf(".", ",", "!", "?") &&
+            ic.getSelectedText(0).isNullOrEmpty()) {
+            val spaced = ic.getTextBeforeCursor(1, 0)?.toString() == " "
+            if (spaced) ic.deleteSurroundingText(1, 0)
+            // A space already completed this word, so avoid a duplicate count or correction.
+            if (!spaced) {
+                if (settings.autocorrectEnabled && correctAtBoundary(text)) return
+                if (settings.learnPhrases && canRemember()) completed = ic.getTextBeforeCursor(96, 0)?.toString()
             }
         }
         var output = text
@@ -263,10 +500,12 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             val openers = " \n\r\t([{<\u2013\u2014/"
             output = if (before.isEmpty() || before.last() in openers) "\u201C" else "\u201D"
         }
-        ic?.commitText(output, 1)
-        if (keyboardView.currentPage() == KeyboardPage.EMOJI || text.codePoints().anyMatch { it >= 0x1F000 }) {
+        if (ic?.commitText(output, 1) == true && completed != null) {
+            remember(completed, SuggestionEngine.currentWord(completed))
+        }
+        if (canRemember() && (keyboardView.currentPage() == KeyboardPage.EMOJI || text.codePoints().anyMatch { it >= 0x1F000 || it == 0x2764 })) {
             settings.addEmojiRecent(text)
-            keyboardView.setEmojiRecents(settings.emojiRecents)
+            keyboardView.setEmojiRecents(if (passwordField) emptyList() else settings.emojiRecents)
         }
         refreshShiftAfterEdit()
         refreshSuggestions()
@@ -292,8 +531,8 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         }
         val before = ic.getTextBeforeCursor(256, 0)?.toString().orEmpty()
         val match = Regex("[\\p{L}\\p{N}'’]+\\s*$").find(before)
-        val count = match?.value?.length?.coerceAtLeast(1) ?: 1
-        ic.deleteSurroundingText(count, 0)
+        if (match == null) return onBackspace()
+        ic.deleteSurroundingText(match.value.length, 0)
         refreshShiftAfterEdit()
         refreshSuggestions()
     }
@@ -307,12 +546,17 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onBackspace() {
         val ic = currentInputConnection ?: return
+        val corrected = lastCorrectionApplied
+        if (corrected != null && ic.getSelectedText(0).isNullOrEmpty() &&
+            ic.getTextBeforeCursor(corrected.length, 0)?.toString() == corrected) {
+            return onUndo()
+        }
         hideUndo()
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
         } else {
-            ic.deleteSurroundingText(1, 0)
+            if (!ic.deleteSurroundingTextInCodePoints(1, 0)) sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
         }
         refreshShiftAfterEdit()
         refreshSuggestions()
@@ -324,10 +568,21 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         val info = currentInputEditorInfo
         val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
         val noEnterAction = (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
-        if (action != EditorInfo.IME_ACTION_NONE && !noEnterAction) {
-            ic.performEditorAction(action)
+        if (info?.actionLabel != null && !noEnterAction) {
+            ic.performEditorAction(info.actionId)
+        } else if (action > EditorInfo.IME_ACTION_NONE && !noEnterAction) {
+            if (!ic.performEditorAction(action)) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+        } else if (numericField || info?.inputType == InputType.TYPE_NULL) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
         } else {
-            ic.commitText("\n", 1)
+            val line = ic.getTextBeforeCursor(256, 0)?.toString().orEmpty().substringAfterLast('\n')
+            val prefix = when (style) {
+                Style.CODE -> line.takeWhile { it == ' ' || it == '\t' } +
+                    if (line.trimEnd().endsWith('{')) "    " else ""
+                Style.NOTES -> Regex("""^( *)(?:[-*•] )(?=\S)""").find(line)?.value.orEmpty()
+                else -> ""
+            }
+            ic.commitText("\n$prefix", 1)
         }
         refreshShiftAfterEdit()
         refreshSuggestions()
@@ -336,26 +591,13 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     override fun onSpace() {
         hideUndo()
         val ic = currentInputConnection ?: return
-        if (settings.autocorrectEnabled && autoCorrectAllowed) {
-            val word = wordBeforeCursor()
-            val correction = SuggestionEngine.correct(word, settings.personalWords, allowTwoEdit = true)
-            if (correction != null && !correction.equals(word, ignoreCase = true)) {
-                val applied = "$correction "
-                val restore = "$word "
-                ic.deleteSurroundingText(word.length, 0)
-                ic.commitText(applied, 1)
-                lastCorrectionApplied = applied
-                lastCorrectionRestore = restore
-                lastInsertedText = null
-                lastInsertedLength = 0
-                correctionsApplied++
-                keyboardView.showUndo(true)
-                keyboardView.setStatus("Auto-corrected · UNDO")
-                refreshShiftAfterEdit()
-                refreshSuggestions()
-                return
-            }
+        if (!ic.getSelectedText(0).isNullOrEmpty()) {
+            ic.commitText(" ", 1)
+            refreshShiftAfterEdit()
+            refreshSuggestions()
+            return
         }
+        if (settings.autocorrectEnabled && autoCorrectAllowed && correctAtBoundary(" ")) return
         if (autoCorrectAllowed && ic.getTextBeforeCursor(1, 0)?.toString() == " ") {
             val two = ic.getTextBeforeCursor(2, 0)?.toString().orEmpty()
             val beforeSpace = two.firstOrNull()
@@ -367,7 +609,9 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
                 return
             }
         }
-        ic.commitText(" ", 1)
+        val before = if (autoCorrectAllowed && canRemember() && settings.learnPhrases)
+            ic.getTextBeforeCursor(96, 0)?.toString() else null
+        if (ic.commitText(" ", 1) && before != null) remember(before, SuggestionEngine.currentWord(before))
         refreshShiftAfterEdit()
         refreshSuggestions()
     }
@@ -381,15 +625,29 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onUndo() {
+        deletedByVoice?.let { undo ->
+            val ic = currentInputConnection
+            if (!passwordField && !numericField && ic != null && ic.getSelectedText(0).isNullOrEmpty() &&
+                ic.getTextBeforeCursor(48, 0)?.toString() == undo.left &&
+                ic.getTextAfterCursor(32, 0)?.toString() == undo.right) {
+                ic.commitText(undo.removed, 1)
+            } else toast("Text moved. Undo cancelled.")
+            hideUndo()
+            refreshShiftAfterEdit()
+            refreshSuggestions()
+            return
+        }
         val corrected = lastCorrectionApplied
         val restoreText = lastCorrectionRestore
         if (corrected != null && restoreText != null) {
             val ic = currentInputConnection
             if (ic != null) {
                 val before = ic.getTextBeforeCursor(corrected.length, 0)?.toString()
-                if (before == corrected) {
+                if (before == corrected && ic.getSelectedText(0).isNullOrEmpty()) {
                     ic.deleteSurroundingText(corrected.length, 0)
-                    ic.commitText(restoreText, 1)
+                    if (ic.commitText(restoreText, 1) && canRemember() && autoCorrectAllowed) {
+                        memory.reject(restoreText.dropLast(1))
+                    }
                     toast("Correction undone")
                 } else {
                     toast("Can't undo — the text moved")
@@ -397,7 +655,8 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             }
             lastCorrectionApplied = null
             lastCorrectionRestore = null
-            keyboardView.showUndo(false)
+            hideUndo()
+            refreshShiftAfterEdit()
             refreshSuggestions()
             return
         }
@@ -409,9 +668,9 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
         val before = ic.getTextBeforeCursor(lastInsertedLength, 0)?.toString()
-        if (before == text) {
+        if (before == text && ic.getSelectedText(0).isNullOrEmpty()) {
             ic.deleteSurroundingText(lastInsertedLength, 0)
-            toast("Dictation removed")
+            toast("Insertion undone")
         } else {
             toast("Can't undo — the text moved")
         }
@@ -421,127 +680,86 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         lastCorrectionRestore = null
         keyboardView.showUndo(false)
         keyboardView.setStatus("Tap the mic and speak")
+        refreshShiftAfterEdit()
+        refreshSuggestions()
     }
 
     override fun onCancelDictation() {
         cancelDictation()
     }
 
+    private val clipboardChanged = ClipboardManager.OnPrimaryClipChangedListener {
+        if (::keyboardView.isInitialized && keyboardView.isClipboardMode()) refreshClipboardPanel()
+    }
+
     override fun onClipboardRequest() {
         if (!::keyboardView.isInitialized) return
+        if (passwordField || keyboardView.isClipboardMode()) return
         if (dictationActive || transcribing) cancelDictation()
         refreshClipboardPanel()
         keyboardView.showClipboardMode()
+        getSystemService(ClipboardManager::class.java)?.addPrimaryClipChangedListener(clipboardChanged)
     }
 
-    private fun clipboardText(): String {
-        val manager = getSystemService(ClipboardManager::class.java) ?: return ""
-        val clip = manager.primaryClip ?: return ""
-        if (clip.itemCount == 0) return ""
-        return clip.getItemAt(0).coerceToText(this)?.toString().orEmpty().trim()
-    }
+    private fun currentClip() = runCatching {
+        getSystemService(ClipboardManager::class.java)?.primaryClip
+    }.getOrNull()
+
+    private fun ClipData.sensitive() =
+        description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
+
+    private fun ClipData.plainText() = if (itemCount == 0) "" else getItemAt(0).text?.toString().orEmpty()
 
     private fun refreshClipboardPanel() {
-        if (!::keyboardView.isInitialized) return
-        val selected = runCatching { currentInputConnection?.getSelectedText(0)?.toString() }.getOrNull()
+        if (!::keyboardView.isInitialized || passwordField) return
+        val clip = currentClip()
+        val sensitive = clip?.sensitive() == true
+        val current = if (sensitive) "" else clip?.plainText().orEmpty()
+        val items = if (settings.keepClips && canRemember()) settings.clips() else emptyList()
         keyboardView.setClipboardData(
-            items = if (passwordField) emptyList() else settings.clipboardHistory,
-            preview = if (passwordField) "" else clipboardText(),
-            canCopy = !passwordField && !selected.isNullOrEmpty(),
+            items = items.map { it.text }.filter { it != current },
+            preview = current,
+            sensitive = sensitive,
         )
     }
 
     override fun onClipboardPaste() {
-        val text = clipboardText()
-        if (text.isBlank()) {
-            toast("The clipboard is empty")
-            return
-        }
+        val clip = currentClip()
+        val text = clip?.plainText().orEmpty()
+        if (text.isEmpty()) return toast("No text to paste")
+        paste(text, clip?.sensitive() == false)
+    }
+
+    override fun onClipboardItem(text: String) = paste(text, true)
+
+    private fun paste(text: String, remember: Boolean) {
+        if (passwordField || text.isEmpty()) return
         hideUndo()
-        currentInputConnection?.commitText(text, 1)
-        if (!passwordField) settings.addClipboardHistory(text)
-        keyboardView.hideClipboardMode()
-        refreshShiftAfterEdit()
-        refreshSuggestions()
-        toast("Pasted")
-    }
-
-    override fun onClipboardCopy() {
-        if (passwordField) {
-            toast("Copy is off in password fields")
-            return
-        }
-        // Some editors drop the selection when the IME opens a panel, so fall
-        // back to the text captured by Select all.
-        copyAttempts++
-        val live = runCatching { currentInputConnection?.getSelectedText(0)?.toString() }.getOrNull()
-            ?.takeIf { it.isNotBlank() }
-        val selected = live ?: lastSelectedText
-        if (selected.isNullOrBlank()) {
-            toast("Select some text first")
-            return
-        }
-        val manager = getSystemService(ClipboardManager::class.java)
-        manager?.setPrimaryClip(ClipData.newPlainText("Parakey", selected))
-        settings.addClipboardHistory(selected)
-        copySuccesses++
-        refreshClipboardPanel()
-        toast("Copied")
-    }
-
-    override fun onClipboardSelectAll() {
-        val ic = currentInputConnection ?: return
-        // setSelection works for every editor; performContextMenuAction does not.
-        val text = ic.getTextBeforeCursor(50_000, 0)?.toString().orEmpty() +
-            ic.getTextAfterCursor(50_000, 0)?.toString().orEmpty()
-        if (text.isEmpty()) {
-            toast("Nothing to select")
-            return
-        }
-        ic.setSelection(0, text.length)
-        lastSelectedText = text
-        mainHandler.postDelayed({
-            refreshClipboardPanel()
-            toast("Selected all")
-        }, 150)
-    }
-
-    override fun onClipboardClear() {
-        val manager = getSystemService(ClipboardManager::class.java)
-        if (Build.VERSION.SDK_INT >= 28) {
-            manager?.clearPrimaryClip()
-        } else {
-            manager?.setPrimaryClip(ClipData.newPlainText("", ""))
-        }
-        settings.clearClipboardHistory()
-        refreshClipboardPanel()
-        toast("Clipboard cleared")
-    }
-
-    override fun onClipboardItem(text: String) {
-        if (text.isBlank()) return
-        hideUndo()
-        currentInputConnection?.commitText(text, 1)
-        if (!passwordField) settings.addClipboardHistory(text)
-        keyboardView.hideClipboardMode()
+        if (currentInputConnection?.commitText(text, 1) != true) return toast("Could not paste")
+        if (remember && canRemember()) settings.addClipboardHistory(text)
+        onClipboardClose()
         refreshShiftAfterEdit()
         refreshSuggestions()
     }
 
     override fun onClipboardClose() {
+        getSystemService(ClipboardManager::class.java)?.removePrimaryClipChangedListener(clipboardChanged)
         keyboardView.hideClipboardMode()
     }
 
     private fun hideUndo() {
+        deletedByVoice = null
         if (!::keyboardView.isInitialized) return
-        lastSelectedText = null
+        lastCorrectionApplied = null
+        lastCorrectionRestore = null
         lastInsertedText = null
         lastInsertedLength = 0
         keyboardView.showUndo(false)
         if (!keyboardView.isVoiceMode()) {
             keyboardView.setStatus(
                 when {
-                    numericField && keyboardView.isNumericOnly() -> "Number pad"
+                    numericField && passwordField -> "PIN"
+                    numericField -> "Number pad"
                     passwordField -> "Voice typing is off in password fields"
                     else -> "Tap the mic and speak"
                 },
@@ -551,6 +769,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun allowsAutoCorrect(info: EditorInfo): Boolean {
         val type = info.inputType
+        if (isPasswordField(info)) return false
         if (type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0) return false
         val variation = type and InputType.TYPE_MASK_VARIATION
         return when (type and InputType.TYPE_MASK_CLASS) {
@@ -582,14 +801,14 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     private fun initialShift(info: EditorInfo?): ShiftState {
-        if (info == null || !settings.autoCapitalizeEnabled) return ShiftState.OFF
+        if (info == null || style == Style.CODE || !settings.autoCapitalizeEnabled) return ShiftState.OFF
         val caps = currentInputConnection?.getCursorCapsMode(info.inputType) ?: 0
         return if (caps != 0) ShiftState.ON else ShiftState.OFF
     }
 
     private fun refreshShiftAfterEdit() {
         if (!::keyboardView.isInitialized) return
-        if (!settings.autoCapitalizeEnabled) {
+        if (!settings.autoCapitalizeEnabled || style == Style.CODE) {
             // An explicit caps-lock is still the user's choice; only ordinary
             // auto-shift is disabled by this setting.
             if (keyboardView.shiftState() != ShiftState.CAPS) {
@@ -631,43 +850,44 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
         dictationActive = true
-        val requestGeneration = ++generation
+        generation++
         keyboardView.showVoiceMode()
-        keyboardView.setStatus("Preparing model…")
-        engine.preload { ok, error ->
-            mainHandler.post {
-                if (!dictationActive || requestGeneration != generation) return@post
-                if (ok) {
-                    startRecorder()
-                } else {
-                    failDictation(error ?: "The speech model could not load.")
-                }
-            }
-        }
+        hideUndo()
+        engine.preload()
+        startRecorder()
     }
 
     private fun startRecorder() {
         if (!dictationActive) return
-        keyboardView.setStatus("Listening…")
-        keyboardView.setRecording(true)
+        keyboardView.setStatus("Starting microphone…")
         requestAudioFocus()
+        val session = generation
         val newRecorder = AudioRecorder(
-            onAmplitude = { level -> mainHandler.post { if (::keyboardView.isInitialized) keyboardView.addAmplitude(level) } },
+            silenceStop = settings.silenceStop,
+            onAmplitude = { level -> mainHandler.post { if (generation == session && dictationActive) keyboardView.addAmplitude(level) } },
             onError = { message ->
                 mainHandler.post {
-                    if (dictationActive) failDictation(message)
+                    if (generation == session && dictationActive) failDictation(message)
                 }
             },
             onAutoStop = {
                 mainHandler.post {
-                    if (dictationActive) stopDictation()
+                    if (generation == session && dictationActive) stopDictation()
                 }
             },
         )
         recorder = newRecorder
-        if (!newRecorder.start()) {
-            recorder = null
-            failDictation("The microphone could not start.")
+        // Serialize open/stop/release independently of inference, including rapid cancel + retry.
+        captureWorker.execute {
+            if (session != generation) return@execute
+            if (newRecorder.start()) {
+                mainHandler.post {
+                    if (session == generation && dictationActive) {
+                        keyboardView.setRecording(true)
+                        keyboardView.setStatus("Listening…")
+                    }
+                }
+            }
         }
     }
 
@@ -685,16 +905,27 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         keyboardView.setProcessing(true)
         keyboardView.setStatus("Transcribing…")
         val currentGeneration = generation
-        worker.execute {
+        captureWorker.execute capture@{
             val recording = current.stop()
             if (recording == null || recording.samples.size < 1_600 || recording.durationMs < 250) {
                 mainHandler.post {
                     if (currentGeneration == generation) failDictation("Didn't catch that — try again.")
                 }
-                return@execute
+                return@capture
             }
+            mainHandler.post {
+                if (currentGeneration == generation) decode(recording.samples, currentGeneration)
+            }
+        }
+    }
+
+    private fun decode(samples: FloatArray, currentGeneration: Int) {
+        worker.execute {
             try {
-                val transcription = engine.transcribe(recording.samples)
+                if (currentGeneration != generation) return@execute
+                if (!engine.awaitReady(60_000)) error(engine.lastError() ?: "Speech model unavailable")
+                if (currentGeneration != generation) return@execute
+                val transcription = engine.transcribe(samples)
                 mainHandler.post {
                     if (currentGeneration == generation) finishDictation(transcription)
                 }
@@ -706,20 +937,42 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
-    private fun finishDictation(transcription: Transcription) {
+    private fun deleteSpokenWord() {
+        val ic = currentInputConnection ?: return
+        if (!ic.getSelectedText(0).isNullOrEmpty()) return failDictation("Deselect text first")
+        val before = ic.getTextBeforeCursor(256, 0)?.toString().orEmpty()
+        if (ic.getTextAfterCursor(1, 0)?.firstOrNull()?.isLetterOrDigit() == true) return failDictation("Move to the end of a word first")
+        val match = Regex("""[\p{L}\p{M}\p{N}'’]+[.,?!]*\s*$""").find(before)
+        if (match == null || (match.range.first == 0 && before.length == 256) ||
+            !ic.deleteSurroundingText(match.value.length, 0)) return failDictation("No word to delete")
+        hideUndo()
+        deletedByVoice = DeletedWord(match.value, before.take(match.range.first).takeLast(48),
+            ic.getTextAfterCursor(32, 0)?.toString().orEmpty())
+        keyboardView.hideVoiceMode()
+        keyboardView.setStatus("Word deleted")
+        keyboardView.showUndo(true)
+        refreshShiftAfterEdit()
+        refreshSuggestions()
+    }
+
+    internal fun finishDictation(transcription: Transcription) {
         transcribing = false
         if (!::keyboardView.isInitialized) return
         keyboardView.setProcessing(false)
         keyboardView.setSuggestions(emptyList())
-        val text = TextPostProcessor.clean(transcription.text)
-        if (text.isBlank()) {
-            keyboardView.setStatus("Didn't catch that — try again.")
-            mainHandler.postDelayed({
-                if (!dictationActive && !transcribing) {
-                    keyboardView.hideVoiceMode()
-                    keyboardView.setStatus("Tap the mic and speak")
-                }
-            }, 1_400)
+        if (passwordField || numericField) return cancelDictation()
+        val command = transcription.text.trim().trimEnd('.', '!', '?').lowercase()
+        if (settings.voiceEdits && command == "delete last word") return deleteSpokenWord()
+        val text = when {
+            settings.voiceEdits && command == "new paragraph" -> "\n\n"
+            settings.voiceEdits && command == "new line" -> "\n"
+            style == Style.CODE -> transcription.text.trim()
+            else -> TextPostProcessor.dictation(transcription.text, settings.spokenPunctuation,
+                settings.cleanFillers, settings.formatVoice || style == Style.MAIL, settings.personalWords, settings.voiceAliases,
+                settings.grammar)
+        }
+        if (text.isEmpty()) {
+            failDictation("Didn't catch that — try again.")
             return
         }
         val ic = currentInputConnection
@@ -729,47 +982,38 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
         val insertion = TextPostProcessor.prependSpaceIfNeeded(ic.getTextBeforeCursor(1, 0), text)
-        ic.commitText(insertion, 1)
+        if (!ic.commitText(insertion, 1)) return failDictation("Could not insert dictation")
         lastInsertedText = insertion
         lastInsertedLength = insertion.length
         lastCorrectionApplied = null
         lastCorrectionRestore = null
-        keyboardView.setStatus("Inserted ${text.length} chars · ${transcription.elapsedMs} ms")
+        keyboardView.hideVoiceMode()
+        keyboardView.setStatus("Dictation inserted")
         keyboardView.showUndo(true)
         refreshShiftAfterEdit()
-        mainHandler.postDelayed({
-            if (!dictationActive && !transcribing && lastInsertedText != null) {
-                keyboardView.hideVoiceMode()
-                keyboardView.setStatus("Inserted · tap UNDO to remove")
-            }
-        }, 850)
+        refreshSuggestions()
     }
 
     private fun failDictation(message: String) {
         transcribing = false
         dictationActive = false
-        recorder?.cancel()
+        recorder?.let { active -> captureWorker.execute { active.cancel() } }
         recorder = null
         abandonAudioFocus()
         if (!::keyboardView.isInitialized) return
         keyboardView.setRecording(false)
         keyboardView.setProcessing(false)
-        keyboardView.setStatus(message)
+        keyboardView.hideVoiceMode()
         toast(message)
-        mainHandler.postDelayed({
-            if (!dictationActive && !transcribing && ::keyboardView.isInitialized) {
-                keyboardView.hideVoiceMode()
-                keyboardView.setStatus("Tap the mic and speak")
-                keyboardView.showUndo(false)
-            }
-        }, 1_800)
+        hideUndo()
+        refreshSuggestions()
     }
 
     private fun cancelDictation() {
         generation++
         dictationActive = false
         transcribing = false
-        recorder?.cancel()
+        recorder?.let { active -> captureWorker.execute { active.cancel() } }
         recorder = null
         abandonAudioFocus()
         if (::keyboardView.isInitialized) {
@@ -797,6 +1041,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
         }
         val manager = audioManager ?: return
         if (Build.VERSION.SDK_INT >= 26) {
+            val session = generation
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -806,7 +1051,7 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
                 )
                 .setOnAudioFocusChangeListener { change ->
                     if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-                        mainHandler.post { if (dictationActive) stopDictation() }
+                        mainHandler.post { if (session == generation && dictationActive) stopDictation() }
                     }
                 }
                 .build()
@@ -831,21 +1076,35 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
 
     fun applyAppearance() {
         if (!::keyboardView.isInitialized) return
-        keyboardView.setPalette(KeyboardTheme.palette(this, settings.theme, settings.accent))
-        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        keyboardView.setDimens(
-            if (landscape) KeyboardDimens(row = 40f, topBar = 40f, letterSize = 18f, specialSize = 11f)
-            else KeyboardDimens(),
-        )
-        keyboardView.setNumberRow(settings.numberRowEnabled)
-        val numeric = settings.numericPadEnabled && numericField
+        keyboardView.applyStyle(settings, resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        host.configure(settings.layoutMode == 2 && !passwordField && !numericField,
+            keyboardView.palette.background, keyboardView.palette.hint)
+        val numeric = numericField && (settings.numericPadEnabled || passwordField)
         val flags = currentInputEditorInfo?.inputType ?: 0
+        val info = currentInputEditorInfo
+        val action = if (info == null || info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) "" else
+            when (info.imeOptions and EditorInfo.IME_MASK_ACTION) {
+                EditorInfo.IME_ACTION_DONE -> "Done"
+                EditorInfo.IME_ACTION_NEXT -> "Next"
+                EditorInfo.IME_ACTION_SEARCH -> "Search"
+                EditorInfo.IME_ACTION_GO -> "Go"
+                EditorInfo.IME_ACTION_SEND -> "Send"
+                EditorInfo.IME_ACTION_PREVIOUS -> "Prev"
+                else -> ""
+            }
+        val shortcut = when (flags and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)) {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS -> "@"
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI -> "/"
+            else -> if (style == Style.CODE) "_" else ","
+        }
+        keyboardView.setEditor(flags and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_PHONE, shortcut, action, passwordField)
         keyboardView.setNumberPadOptions(
-            decimal = numeric && flags and InputType.TYPE_NUMBER_FLAG_DECIMAL != 0,
-            signed = numeric && flags and InputType.TYPE_NUMBER_FLAG_SIGNED != 0,
+            decimal = numeric && !passwordField && flags and InputType.TYPE_NUMBER_FLAG_DECIMAL != 0,
+            signed = numeric && !passwordField && flags and InputType.TYPE_NUMBER_FLAG_SIGNED != 0,
         )
         keyboardView.setNumericOnly(numeric)
-        keyboardView.setEmojiRecents(settings.emojiRecents)
+        keyboardView.setEmojiRecents(if (passwordField) emptyList() else settings.emojiRecents)
         keyboardView.setFeedback(settings.hapticsEnabled, settings.soundEnabled)
     }
 
@@ -875,7 +1134,6 @@ class ParakeyImeService : InputMethodService(), KeyboardView.Listener {
             "\"numberRow\":${settings.numberRowEnabled},\"numericPad\":${settings.numericPadEnabled},\"haptics\":${settings.hapticsEnabled}," +
             "\"emojiRecents\":[${settings.emojiRecents.joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }}]," +
             "\"clipboardRecent\":[${settings.clipboardHistory.joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }}]," +
-            "\"selectedLength\":${lastSelectedText?.length ?: 0},\"copyAttempts\":$copyAttempts,\"copySuccesses\":$copySuccesses," +
             "\"sound\":${settings.soundEnabled},\"hapticEvents\":$hapticEvents,\"soundEvents\":$soundEvents," +
             "\"palette\":{$paletteJson}," +
             "\"modelReady\":${modelRepository.isInstalled()}," +

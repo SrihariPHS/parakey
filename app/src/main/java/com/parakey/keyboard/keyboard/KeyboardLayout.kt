@@ -64,12 +64,14 @@ object KeyboardLayouts {
         emojiRecents: List<String> = emptyList(),
         numberDecimal: Boolean = false,
         numberSigned: Boolean = false,
+        phone: Boolean = false,
+        shortcut: String = ",",
     ): KeyboardSpec = when (page) {
-        KeyboardPage.LETTERS -> letters(numberRow)
+        KeyboardPage.LETTERS -> letters(numberRow, shortcut)
         KeyboardPage.SYMBOLS -> symbols()
         KeyboardPage.MORE_SYMBOLS -> moreSymbols()
         KeyboardPage.EMOJI -> emoji(emojiRecents)
-        KeyboardPage.NUMBER -> numberPad(numberDecimal, numberSigned)
+        KeyboardPage.NUMBER -> numberPad(numberDecimal, numberSigned, phone)
     }
 
     fun displayLabel(key: Key, page: KeyboardPage, shift: ShiftState): String {
@@ -93,7 +95,7 @@ object KeyboardLayouts {
         numberRow = numberRow,
     )
 
-    private fun letters(numberRow: Boolean): KeyboardSpec {
+    private fun letters(numberRow: Boolean, shortcut: String): KeyboardSpec {
         val rows = mutableListOf<KeyRow>()
         if (numberRow) {
             rows.add(
@@ -134,7 +136,7 @@ object KeyboardLayouts {
                 KeyRow(
                     listOf(
                         Key(KeyAction.SYMBOLS, label = "?123", weight = 1.35f, special = true),
-                        char(","),
+                        char(shortcut),
                         Key(KeyAction.EMOJI, icon = KeyIcon.EMOJI, weight = 0.85f),
                         Key(KeyAction.SPACE, label = "space", weight = 4.0f),
                         char("."),
@@ -236,21 +238,25 @@ object KeyboardLayouts {
         )
     }
 
-    private fun numberPad(decimal: Boolean, signed: Boolean): KeyboardSpec {
-        val bottom = mutableListOf<Key>()
-        bottom.add(Key(KeyAction.LETTERS, label = "ABC", weight = 1f, special = true))
-        bottom.add(Key(KeyAction.BACKSPACE, icon = KeyIcon.BACKSPACE, weight = 1f, special = true))
-        bottom.add(char("0"))
-        if (decimal) bottom.add(char("."))
-        if (signed) bottom.add(char("-"))
-        bottom.add(Key(KeyAction.ENTER, icon = KeyIcon.ENTER, weight = 1f, special = true, accent = true))
-        return KeyboardSpec(
-            listOf(
-                KeyRow(listOf(char("1"), char("2"), char("3"))),
-                KeyRow(listOf(char("4"), char("5"), char("6"))),
-                KeyRow(listOf(char("7"), char("8"), char("9"))),
-                KeyRow(bottom),
-            ),
-        )
+    private fun numberPad(decimal: Boolean, signed: Boolean, phone: Boolean): KeyboardSpec {
+        val delete = Key(KeyAction.BACKSPACE, icon = KeyIcon.BACKSPACE, special = true)
+        val enter = Key(KeyAction.ENTER, icon = KeyIcon.ENTER, special = true, accent = true)
+        val rows = listOf("123", "456", "789").map { digits ->
+            digits.map { char(it.toString()) }
+        }
+        if (phone) return KeyboardSpec(listOf(
+            KeyRow(rows[0] + char("+", special = true)),
+            KeyRow(rows[1] + delete),
+            KeyRow(rows[2] + char(",", special = true)),
+            KeyRow(listOf(char("*"), char("0"), char("#"), enter)),
+        ))
+        val bottom = buildList {
+            add(delete)
+            if (signed) add(char("-"))
+            add(char("0"))
+            if (decimal) add(char("."))
+            add(enter)
+        }
+        return KeyboardSpec(rows.map { KeyRow(it) } + KeyRow(bottom))
     }
 }
