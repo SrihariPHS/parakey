@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces the run before it. Every push to main is checked.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,6 +24,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -27,6 +33,13 @@ jobs:
 
       - name: Make Gradle executable
         run: chmod +x gradlew
+
+      # Robolectric downloads a whole Android for its tests, outside Gradle's own folder.
+      - name: Cache Robolectric's Android
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('app/build.gradle.kts') }}
 
       - name: Build and test
         run: ./gradlew :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
